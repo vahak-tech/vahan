@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vahan"
+version = "0.1.0"
+description = "Vahan: the worker node for Vahak"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+    "vahak-protocol>=0.1,<0.2",
+    "cryptography>=42",
+    "httpx>=0.27.0",
+    "httpx-sse>=0.4.0",
+    "protego>=0.3",
+    "psutil>=5.9.0",
+    "typer>=0.12",
+    "uuid6>=2024.1.12",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.5", "pip-audit>=2.7"]
+
+[project.scripts]
+vahan = "vahan.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vahan"]
+# The container recipe and harness are plain files inside the package.
+artifacts = ["src/vahan/sandbox/Containerfile"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+markers = ["podman: needs a working Podman and the runtime image"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["UP042", "B008"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vahan", "vahak_protocol"]
