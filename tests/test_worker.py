@@ -1,0 +1,451 @@
+"""The grant loop against a scripted server."""
+
+import base64
+import json
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import httpx
+import pytest
+from sandbox_helpers import ORG, FakeManager, Pilot, bundle, manifest
+from site_helpers import Reply
+
+from vahak_protocol.sandbox import SandboxState, SandboxStatus
+from vahan import config
+from vahan.client import Client, DeviceRevoked
+from vahan.grant_loop import Worker
+from vahan.outbox import Store
+from vahan.sandbox.manager import RunReport
+from vahan.sandbox.proxy import Stats
+
+PILOT = Pilot()
+ARCHIVE = bundle({"script.py": "def handle(ctx, endpoint): pass\n"})
+SIGNATURE = PILOT.sign(ARCHIVE, manifest())
+SHA = __import__("hashlib").sha256(ARCHIVE).hexdigest()
+
+
+class ScriptedServer:
+    def __init__(self):
+        self.grants: list[dict] = []
+        self.results: list[tuple[str, dict]] = []
+        self.requests: list[dict] = []
+        self.acks: list[tuple[str, dict]] = []
+        self.log: list[str] = []
+        self.result_status = 200
+        self.down = False
+        self.revoked = False
+        self.bundle_requests = 0
+        self.signature = SIGNATURE
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("down", request=request)
+        if self.revoked:
+            return httpx.Response(
+                403, json={"error": {"code": "device_revoked", "message": "revoked"}}
+            )
+        path = request.url.path
+        if path.startswith("/v1/bundles/"):
+            self.bundle_requests += 1
+            return httpx.Response(
+                200,
+                content=ARCHIVE,
+                headers={"X-Vahak-Signature": base64.b64encode(self.signature.encode()).decode()},
+            )
+        body = json.loads(request.content or b"{}")
+        self.log.append(path)
+        if path == "/v1/attempts/next":
+            self.requests.append(body)
+            if not self.grants:
+                return httpx.Response(204, headers={"X-Vahak-Retry-After-Ms": "250"})
+            return httpx.Response(200, json=self.grants.pop(0))
+        if path.endswith("/result"):
+            if self.result_status != 200:
+                code = "conflict" if self.result_status == 409 else "unavailable"
+                return httpx.Response(
+                    self.result_status, json={"error": {"code": code, "message": "no"}}
+                )
+            self.results.append((path.split("/")[3], body))
+            return httpx.Response(200, json={"want_content": False})
+        if path.endswith("/ack"):
+            self.acks.append((path.split("/")[3], body))
+            return httpx.Response(204)
+        return httpx.Response(200, json={"server_time": "2026-11-29T10:00:00Z"})
+
+
+def grant(url, *, resumed=False, wait_ms=0, valid_for_ms=60_000, attempt_id=None, **extra):
+    return {
+        "attempt": {"id": attempt_id or str(uuid4()), "number": 1},
+        "job": {"id": str(uuid4())},
+        "endpoint": url,
+        "source": {"id": str(uuid4()), "name": "s", "base_url": url},
+        "instruction": {
+            "bundle_id": str(uuid4()),
+            "sha256": SHA,
+            "version": 1,
+            "entrypoint": "script.py",
+            "params": {},
+        },
+        "wait_ms": wait_ms,
+        "valid_for_ms": valid_for_ms,
+        "resumed": resumed,
+        **extra,
+    }
+
+
+@pytest.fixture
+async def rig(tmp_path):
+    config.update(
+        tmp_path,
+        server_url="https://v.test",
+        token="vhn_t",
+        org_id=str(ORG),
+        pilot_public_key=PILOT.public,
+        pilot_key_fingerprint=PILOT.fingerprint,
+    )
+    config.set_policy(tmp_path, refuse_private_network=False)
+    server = ScriptedServer()
+    client = Client("https://v.test", "vhn_t", transport=httpx.MockTransport(server))
+    store = Store(tmp_path)
+    worker = Worker(tmp_path, client, store, FakeManager())
+    yield worker, server, tmp_path
+    store.close()
+    await client.close()
+
+
+async def test_one_attempt_is_fetched_saved_reported_and_logged(rig, site):
+    worker, server, home = rig
+    site.routes["/robots.txt"] = Reply(body=b"User-agent: *\nCrawl-delay: 3\n")
+    server.grants.append(grant(site.url("/a")))
+    assert await worker.step() == 0
+    attempt_id, result = server.results[0]
+    assert result["status"] == "succeeded" and result["http_status"] == 200
+    assert result["kind"] == "navigation" and result["page"]["content_hash"].startswith("sha256:")
+    assert (home / "pages" / f"{result['page']['uid']}.gz").exists()
+    assert worker.store.pending() == [] and not worker.store.was_started(attempt_id)
+    assert worker.store.recent_requests()[0][4] == site.url("/a")
+    # The page's content never goes to the server.
+    assert "<html>" not in json.dumps(result)
+    # The Crawl-delay goes with the next request, once.
+    await worker.step()
+    await worker.step()
+    assert server.requests[1] == {"crawl_delay_s": 3.0} and server.requests[2] == {}
+
+
+async def test_the_wait_is_respected(rig, site):
+    import time
+
+    worker, server, _ = rig
+    server.grants.append(grant(site.url("/a"), wait_ms=400))
+    began = time.monotonic()
+    await worker.step()
+    assert site.requests[0][1] - began >= 0.4
+
+
+async def test_a_result_survives_a_lost_connection_and_goes_first(rig, site):
+    worker, server, home = rig
+    server.grants.append(grant(site.url("/a")))
+    original = worker.client.report
+
+    async def cut(*args):
+        server.down = True
+        return await original(*args)
+
+    worker.client.report = cut
+    await worker.step()
+    assert len(worker.store.pending()) == 1 and server.results == []
+    worker.client.report = original
+
+    # While it cannot report, it makes no new requests.
+    before = len(site.requests)
+    assert await worker.step() > 0
+    assert len(site.requests) == before
+
+    server.down = False
+    server.log.clear()
+    await worker.step()
+    assert server.log[0].endswith("/result") and server.log[1] == "/v1/attempts/next"
+    assert worker.store.pending() == []
+
+
+@pytest.mark.parametrize("status,kept", [(409, 0), (404, 0), (503, 1), (500, 1)])
+async def test_which_refused_results_are_kept(rig, site, status, kept):
+    worker, server, _ = rig
+    server.result_status = status
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    assert len(worker.store.pending()) == kept
+
+
+async def test_a_request_is_never_made_twice_after_a_restart(rig, site):
+    worker, server, _ = rig
+    attempt_id = str(uuid4())
+    worker.store.mark_started(attempt_id)
+    server.grants.append(grant(site.url("/a"), resumed=True, attempt_id=attempt_id))
+    await worker.step()
+    assert site.requests == []
+    assert [i for i, _ in server.results] == [attempt_id]
+    assert server.results[0][1]["error"] == "interrupted"
+
+
+async def test_a_resumed_attempt_that_never_started_runs(rig, site):
+    worker, server, _ = rig
+    server.grants.append(grant(site.url("/a"), resumed=True))
+    await worker.step()
+    assert server.results[0][1]["status"] == "succeeded"
+
+
+async def test_an_expired_slot_is_not_used(rig, site):
+    worker, server, _ = rig
+    server.grants.append(grant(site.url("/a"), wait_ms=10, valid_for_ms=500))
+    await worker.step()
+    assert site.requests == [] and server.results == []
+
+
+async def test_a_refusal_by_the_owner_is_reported_without_a_request(rig, site):
+    worker, server, home = rig
+    config.set_policy(home, allowed_domains=["example.com"])  # edited while running
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    assert (result["status"], result["error"]) == ("blocked", "blocked_by_owner")
+    assert site.requests == [] and "page" not in server.results[0][1]
+
+
+async def test_execution_off_asks_for_nothing(rig):
+    worker, server, home = rig
+    config.set_policy(home, execution=False)
+    assert await worker.step() == 5
+    assert server.requests == []
+
+
+async def test_429_is_reported_with_retry_after(rig, site):
+    worker, server, _ = rig
+    site.routes["/a"] = Reply(429, headers={"Retry-After": "30"})
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    assert (result["status"], result["retry_after_s"], result["signal"]) == (
+        "failed",
+        30,
+        "rate_limited",
+    )
+
+
+async def test_five_refusals_in_a_row_report_a_block(rig, site):
+    worker, server, _ = rig
+    for i in range(12):
+        site.routes[f"/{i}"] = Reply(403)
+    site.routes["/ok"] = Reply(200)
+    order = ["0", "1", "2", "3", "ok", "4", "5", "6", "7", "8", "9"]
+    for name in order:
+        server.grants.append(grant(site.url(f"/{name}")))
+        await worker.step()
+    signals = [r.get("signal") for _, r in server.results]
+    # A success starts the count again, so only the fifth in a row says blocked.
+    assert signals == [None] * 9 + ["blocked", None]
+    assert server.results[0][1]["status"] == "failed"
+
+
+async def test_a_page_that_loads_with_404_is_reported_as_loaded(rig, site):
+    worker, server, _ = rig
+    site.routes["/missing"] = Reply(404)
+    server.grants.append(grant(site.url("/missing")))
+    await worker.step()
+    assert server.results[0][1]["status"] == "succeeded"
+    assert server.results[0][1]["http_status"] == 404
+
+
+def command(kind, payload=None, *, command_id=None, minutes=10):
+    now = datetime.now(timezone.utc)
+    return json.dumps(
+        {
+            "id": command_id or str(uuid4()),
+            "type": kind,
+            "issued_at": now.isoformat(),
+            "expires_at": (now + timedelta(minutes=minutes)).isoformat(),
+            "payload": payload or {},
+        }
+    )
+
+
+async def test_pause_is_kept_across_a_restart(rig):
+    worker, server, home = rig
+    await worker.handle_event("command", command("pause"))
+    assert await worker.step() == 5 and server.requests == []
+    assert Worker(home, worker.client, worker.store).paused
+    await worker.handle_event("command", command("resume"))
+    await worker.step()
+    assert len(server.requests) == 1
+
+
+async def test_commands_are_deduplicated_and_unknown_ones_refused(rig):
+    worker, server, _ = rig
+    pause = command("pause", command_id=str(uuid4()))
+    await worker.handle_event("command", pause)
+    worker.paused = False
+    await worker.handle_event("command", pause)  # resent: acked again, not run again
+    assert not worker.paused
+    await worker.handle_event("command", command("self_destruct"))
+    await worker.handle_event("command", command("set_proxy", {"proxy_url": "http://x"}))
+    await worker.handle_event("command", command("pause", minutes=-1))
+    assert [a[1] for a in server.acks] == [
+        {"status": "completed"},
+        {"status": "completed"},
+        {"status": "failed", "detail": "unsupported"},
+        {"status": "failed", "detail": "unsupported"},
+        {"status": "failed", "detail": "expired"},
+    ]
+
+
+async def test_abort_stops_the_request_in_flight(rig, site):
+    import asyncio
+    import time
+
+    worker, server, _ = rig
+    site.routes["/slow"] = Reply(delay=3)
+    attempt_id = str(uuid4())
+    server.grants.append(grant(site.url("/slow"), attempt_id=attempt_id))
+    began = time.monotonic()
+    running = asyncio.create_task(worker.step())
+    while "/slow" not in site.paths():
+        await asyncio.sleep(0.02)
+    await worker.handle_event(
+        "command", command("abort", {"attempt_id": attempt_id, "reason": "admin"})
+    )
+    await asyncio.wait_for(running, 2)
+    assert time.monotonic() - began < 2
+    assert server.results[0][0] == attempt_id
+    assert server.results[0][1]["status"] == "aborted"
+
+
+async def test_a_revoked_device_stops(rig):
+    worker, server, _ = rig
+    server.revoked = True
+    with pytest.raises(DeviceRevoked):
+        await worker.step()
+
+
+# --- scripts and bundles -------------------------------------------------------------
+
+
+async def test_the_bundle_is_downloaded_once_and_checked_every_time(rig, site):
+    worker, server, home = rig
+    for name in ("a", "b"):
+        server.grants.append(grant(site.url(f"/{name}")))
+        await worker.step()
+    assert server.bundle_requests == 1
+    assert [r["status"] for _, r in server.results] == ["succeeded", "succeeded"]
+    call = worker.manager.calls[0]
+    assert call["entrypoint"] == "script.py" and call["bundle"] == ARCHIVE
+    assert {"127.0.0.1"} <= call["hosts"]
+
+
+async def test_a_bundle_the_pilot_did_not_sign_is_refused_and_never_run(rig, site):
+    worker, server, home = rig
+    other = Pilot()
+    server.signature = other.sign(ARCHIVE, manifest())
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    assert (result["status"], result["error"]) == ("failed", "bundle_rejected")
+    assert worker.manager.calls == [] and site.requests == []
+    assert not (home / "bundles" / f"{SHA}.zip").exists()
+
+
+async def test_nothing_runs_while_the_sandbox_is_not_ok(rig, site):
+    worker, server, _ = rig
+    worker.manager.status = SandboxStatus(status=SandboxState.unavailable)
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    assert (result["status"], result["error"]) == ("blocked", "sandbox_unsafe")
+    assert worker.manager.calls == []
+
+
+async def test_a_lock_that_fails_its_test_is_reported_and_stops_further_scripts(rig, site):
+    worker, server, _ = rig
+
+    async def unsafe(**_):
+        return RunReport(unsafe="the firewall test failed")
+
+    worker.manager.behave = unsafe
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    assert (result["status"], result["error"]) == ("blocked", "sandbox_unsafe")
+    assert worker.manager.status.status == SandboxState.unsafe
+    server.grants.append(grant(site.url("/b")))
+    await worker.step()
+    assert len(worker.manager.calls) == 1
+
+
+async def test_a_second_navigation_is_reported_as_a_failure(rig, site):
+    worker, server, _ = rig
+
+    async def greedy(**_):
+        return RunReport(
+            navigations=2,
+            extra_navigation=True,
+            nav={"status": 200, "final_url": site.url("/a"), "bytes": 3, "challenge": False},
+            stats=Stats(bytes_in=3, refused=2, refused_hosts=["evil.example"]),
+        )
+
+    worker.manager.behave = greedy
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    assert (result["status"], result["error"]) == ("failed", "extra_navigation")
+    assert result["navigations_seen"] == 2
+    assert result["sandbox"]["refused_connections"] == 2
+    assert result["sandbox"]["refused_hosts"] == ["evil.example"]
+
+
+async def test_endpoints_found_by_the_script_are_made_absolute(rig, site):
+    worker, server, _ = rig
+
+    async def finds(**_):
+        return RunReport(
+            navigations=1,
+            nav={"status": 200, "final_url": site.url("/list/1"), "bytes": 2, "challenge": False},
+            endpoints=["/page/2", "page/3", "https://other.example/x", "mailto:a@b.c"],
+            outputs={"result.json": b"{}"},
+            stats=Stats(bytes_in=2),
+        )
+
+    worker.manager.behave = finds
+    server.grants.append(grant(site.url("/list/1")))
+    await worker.step()
+    assert server.results[0][1]["extracted_endpoints"] == [
+        site.url("/page/2"),
+        site.url("/list/page/3"),
+        "https://other.example/x",
+    ]
+
+
+async def test_a_script_that_never_navigates_fails(rig, site):
+    worker, server, _ = rig
+
+    async def idle(**_):
+        return RunReport(exit_code=0)
+
+    worker.manager.behave = idle
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    assert server.results[0][1]["error"] == "no_navigation"
+    assert server.results[0][1]["status"] == "failed"
+
+
+async def test_a_redirect_hop_is_checked_against_the_gate_and_the_bundle_hosts(rig, site):
+    worker, server, home = rig
+    seen = {}
+
+    async def hops(*, hop, **_):
+        seen["same"] = await hop(site.url("/b"))
+        seen["other"] = await hop("http://localhost:1/x")
+        return RunReport(exit_code=0)
+
+    worker.manager.behave = hops
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    assert seen == {"same": None, "other": "host_not_allowed"}
