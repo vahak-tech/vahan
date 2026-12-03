@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest -q
+      - run: uv run python tools/check_wheel.py --python ${{ matrix.python }}
+
+  sandbox:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y podman
+      - run: podman --version && podman info --format '{{.Host.CgroupsVersion}}'
+      - run: uv sync
+      - name: Build the runtime image
+        env:
+          VAHAN_HOME: ${{ runner.temp }}/vahan
+        run: uv run vahan sandbox install
+      - name: Container tests
+        env:
+          VAHAN_TEST_IMAGE: localhost/vahak-runtime:0.1.0
+        run: uv run pytest -q tests/test_sandbox.py
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.10"
+      - run: uv sync
+      - run: |
+          uv export --no-emit-workspace --no-hashes --no-dev -o requirements.txt
+          uv run pip-audit -r requirements.txt --no-deps --disable-pip
