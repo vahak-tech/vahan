@@ -1,0 +1,331 @@
+"""Tests for ctx.render(), browser image selection/install, and telemetry fields."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from typer.testing import CliRunner
+
+from vahak_protocol.common import PurgeMode
+from vahak_protocol.sandbox import BundleLimits
+from vahan import cli, config, heartbeat, pairing
+from vahan.gate import Gate
+from vahan.sandbox import podman
+from vahan.sandbox.harness import ctx as harness_ctx
+from vahan.sandbox.harness import wire
+from vahan.sandbox.manager import SandboxManager
+
+
+def test_ctx_render_raises_render_unavailable_when_playwright_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent: list[dict] = []
+    monkeypatch.setattr(wire, "send", lambda **kw: sent.append(kw))
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+
+    c = harness_ctx.Context(
+        "http://vahan:pw@127.0.0.1:8080", "https://example.com/p", {}, str(tmp_path), 100_000
+    )
+    with pytest.raises(harness_ctx.Stop) as exc:
+        c.render("https://example.com/p")
+    assert exc.value.kind == "render_unavailable"
+    assert sent[0]["t"] == "nav_start"
+
+
+def test_ctx_render_renders_with_proxy_and_enforces_navigation_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent: list[dict] = []
+    monkeypatch.setattr(wire, "send", lambda **kw: sent.append(kw))
+    responses = iter([{"t": "hop_ok"}])
+    monkeypatch.setattr(wire, "read_line", lambda: next(responses))
+
+    launched: dict = {}
+
+    class DummyResponse:
+        status = 200
+
+        def all_headers(self):
+            return {"Content-Type": "text/html; charset=utf-8"}
+
+    class DummyRequest:
+        def __init__(self, url: str, frame, *, nav: bool = True, redirected_from=None) -> None:
+            self.url = url
+            self.frame = frame
+            self._nav = nav
+            self.redirected_from = redirected_from
+
+        def is_navigation_request(self) -> bool:
+            return self._nav
+
+    class DummyRoute:
+        def __init__(self, req: DummyRequest) -> None:
+            self.request = req
+            self.aborted: str | None = None
+            self.continued = False
+
+        def abort(self, reason: str = "") -> None:
+            self.aborted = reason
+
+        def continue_(self) -> None:
+            self.continued = True
+
+    class DummyPage:
+        def __init__(self) -> None:
+            self.main_frame = object()
+            self.url = "https://example.com/final"
+            self._handler = None
+            self.closed = False
+
+        def route(self, _pattern: str, handler) -> None:
+            self._handler = handler
+
+        def goto(self, url: str, wait_until: str = "load", timeout: int = 30000):
+            r1 = DummyRoute(DummyRequest(url, self.main_frame))
+            self._handler(r1)
+            assert r1.continued
+
+            # Redirect triggers wire hop check
+            r2 = DummyRoute(
+                DummyRequest(
+                    "https://example.com/final",
+                    self.main_frame,
+                    redirected_from=r1.request,
+                )
+            )
+            self._handler(r2)
+            assert r2.continued
+
+            # Secondary non-redirect navigation is blocked
+            r3 = DummyRoute(DummyRequest("https://other.example.com/", self.main_frame))
+            self._handler(r3)
+            assert r3.aborted == "blockedbyclient"
+            raise DummyError("navigation aborted")
+
+        def wait_for_selector(self, _sel: str, timeout: int = 30000) -> None:
+            return None
+
+        def content(self) -> str:
+            return "<html><body><h1>Rendered</h1></body></html>"
+
+    class DummyError(Exception):
+        pass
+
+    class DummyContext:
+        def __init__(self, page: DummyPage) -> None:
+            self._page = page
+
+        def new_page(self) -> DummyPage:
+            return self._page
+
+        def close(self) -> None:
+            self._page.closed = True
+
+    class DummyBrowser:
+        def __init__(self, page: DummyPage) -> None:
+            self._page = page
+            self.closed = False
+
+        def new_context(self, **_kw) -> DummyContext:
+            return DummyContext(self._page)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class DummyPlaywright:
+        def __init__(self, page: DummyPage) -> None:
+            self._page = page
+            self.chromium = SimpleNamespace(launch=self._launch)
+
+        def _launch(self, **kw):
+            launched.update(kw)
+            return DummyBrowser(self._page)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    # Case 1: Blocked secondary navigation raises Stop("extra_navigation")
+    page1 = DummyPage()
+    fake_sync_api = SimpleNamespace(
+        sync_playwright=lambda: DummyPlaywright(page1),
+        Error=DummyError,
+    )
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    c1 = harness_ctx.Context(
+        "http://vahan:pw@127.0.0.1:8080", "https://example.com/p", {}, str(tmp_path), 100_000
+    )
+    with pytest.raises(harness_ctx.Stop) as exc:
+        c1.render("https://example.com/p")
+    assert exc.value.kind == "extra_navigation"
+    assert launched["proxy"] == {
+        "server": "http://127.0.0.1:8080",
+        "username": "vahan",
+        "password": "pw",
+    }
+
+    # Case 2: Clean render returns Response and sends nav summary
+    class CleanPage(DummyPage):
+        def goto(self, url: str, wait_until: str = "load", timeout: int = 30000):
+            r1 = DummyRoute(DummyRequest(url, self.main_frame))
+            self._handler(r1)
+            return DummyResponse()
+
+    sent.clear()
+    page2 = CleanPage()
+    fake_sync_api2 = SimpleNamespace(
+        sync_playwright=lambda: DummyPlaywright(page2),
+        Error=DummyError,
+    )
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(sync_api=fake_sync_api2))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api2)
+
+    c2 = harness_ctx.Context(
+        "http://vahan:pw@127.0.0.1:8080", "https://example.com/p", {}, str(tmp_path), 100_000
+    )
+    resp = c2.render("https://example.com/p", wait_until="domcontentloaded")
+    assert resp.status == 200
+    assert resp.url == "https://example.com/final"
+    assert "<h1>Rendered</h1>" in resp.text
+    assert [m["t"] for m in sent] == ["nav_start", "nav"]
+
+    # Calling render or fetch a second time stops
+    with pytest.raises(harness_ctx.Stop) as exc2:
+        c2.render("https://example.com/p")
+    assert exc2.value.kind == "extra_navigation"
+
+
+@pytest.mark.asyncio
+async def test_manager_uses_browser_image_and_browser_podman_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = podman.PodmanInfo(
+        path="/usr/bin/podman",
+        version=(5, 0, 1),
+        rootless=True,
+        cgroup_version="v2",
+        runtime="crun",
+        using_machine=False,
+    )
+    limits = BundleLimits(memory_mb=512, cpus=1, pids=128, timeout_s=60, output_bytes=1_000_000)
+    args = podman.run_args(info, "box", "sha256:browser", limits, needs_browser=True)
+    assert "--shm-size=64m" in args
+    assert any(a.startswith("--tmpfs=/tmp:") and "size=64m" in a for a in args)
+
+    settings = config.Settings(
+        runtime_image="sha256:base",
+        browser_image="sha256:browser",
+        podman_path="/usr/bin/podman",
+    )
+    manager = SandboxManager(Gate(), lambda: settings)
+    manager.info = info
+    manager.browser_image = "sha256:browser"
+
+    seen_images: list[str | None] = []
+    seen_browser_flags: list[bool] = []
+
+    async def fake_run_container(self, _limits, *, image=None, needs_browser=False, **_kw):
+        seen_images.append(image)
+        seen_browser_flags.append(needs_browser)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(SandboxManager, "_run_container", fake_run_container)
+
+    async def allow(_u: str):
+        return None
+
+    await manager.run(
+        bundle=b"zip",
+        entrypoint="s.py",
+        limits=limits,
+        endpoint="https://example.com",
+        params={},
+        hosts={"example.com"},
+        window_s=30,
+        hop=allow,
+        needs_browser=True,
+    )
+    await manager.run(
+        bundle=b"zip",
+        entrypoint="s.py",
+        limits=limits,
+        endpoint="https://example.com",
+        params={},
+        hosts={"example.com"},
+        window_s=30,
+        hop=allow,
+        needs_browser=False,
+    )
+    assert seen_images == ["sha256:browser", "sha256:base"]
+    assert seen_browser_flags == [True, False]
+
+
+def test_cli_sandbox_install_with_browser_builds_and_saves_both_images(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner = CliRunner()
+    monkeypatch.setenv("VAHAN_HOME", str(tmp_path))
+    config.save(tmp_path, config.Settings())
+
+    info = podman.PodmanInfo(
+        path="/usr/bin/podman",
+        version=(5, 0, 1),
+        rootless=True,
+        cgroup_version="v2",
+        runtime="crun",
+        using_machine=False,
+    )
+    probe = podman.PodmanProbe(
+        path="/usr/bin/podman",
+        cli_version=(5, 0, 1),
+        desktop_path=None,
+        uses_machine=False,
+        info=info,
+    )
+    build_tags: list[str] = []
+
+    async def fake_inspect(*_a, **_kw):
+        return probe
+
+    async def fake_run(_binary, *args: str, **_kw):
+        if args[0] == "build":
+            build_tags.append(args[args.index("-t") + 1])
+        return (0, "", "")
+
+    async def fake_image_id(_binary, ref: str):
+        return "sha256:browser" if "browser" in ref else "sha256:base"
+
+    monkeypatch.setattr(podman, "inspect_environment", fake_inspect)
+    monkeypatch.setattr(podman, "run_podman", fake_run)
+    monkeypatch.setattr(podman, "image_id", fake_image_id)
+
+    res = runner.invoke(cli.app, ["sandbox", "install", "--browser"])
+    assert res.exit_code == 0, res.output
+    assert len(build_tags) == 2
+    assert any("vahak-runtime-browser" in t for t in build_tags)
+
+    saved = config.load(tmp_path)
+    assert saved.runtime_image == "sha256:base"
+    assert saved.browser_image == "sha256:browser"
+
+
+def test_heartbeat_and_pairing_populate_network_and_purge_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(pairing, "local_ip", lambda: "192.168.1.44")
+    hb = heartbeat.build(config.Settings(), tmp_path)
+    assert hb.purge_mode == PurgeMode.off
+    assert hb.network is not None
+    assert hb.network.local_ip == "192.168.1.44"
+    payload = json.loads(hb.model_dump_json())
+    assert payload["purge_mode"] == "off"
+    assert payload["network"]["local_ip"] == "192.168.1.44"
