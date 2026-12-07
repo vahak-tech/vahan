@@ -44,6 +44,7 @@ class RunReport:
     extra_navigation: bool = False
     stderr: str = ""
     probe_limits: dict = field(default_factory=dict)
+    logs: list[str] = field(default_factory=list)
 
 
 def limits_enforced(seen: dict, asked: BundleLimits) -> LimitsEnforced:
@@ -355,8 +356,14 @@ class SandboxManager:
             elif kind == "error":
                 report.error = str(message.get("error", "script_error"))[:100]
                 report.message = str(message.get("message", ""))[:300]
+            elif kind == "log":
+                text = str(message.get("message", ""))[:500]
+                if text:
+                    log.info("script: %s", text)
+                    if len(report.logs) < 50:
+                        report.logs.append(text)
             elif kind == "done":
-                report.error = report.error
+                break
         if closer:
             closer.cancel()
 

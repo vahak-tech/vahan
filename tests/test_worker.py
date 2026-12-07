@@ -508,3 +508,27 @@ async def test_pause_while_waiting_releases_slot_immediately(rig, site):
     assert server.results[0][0] == attempt_id
     assert server.results[0][1]["status"] == "aborted"
     assert site.requests == []
+
+
+async def test_non_result_outputs_still_write_compressed_page_archive(rig, site):
+    import gzip
+
+    worker, server, home = rig
+
+    async def custom_out(**_):
+        return RunReport(
+            navigations=1,
+            nav={"status": 200, "final_url": site.url("/a"), "bytes": 9, "challenge": False},
+            outputs={"other.json": b'{"ok":1}'},
+            stats=Stats(bytes_in=9),
+        )
+
+    worker.manager.behave = custom_out
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+    result = server.results[0][1]
+    uid = result["page"]["uid"]
+    gz_path = home / "pages" / f"{uid}.gz"
+    assert gz_path.exists()
+    assert gzip.decompress(gz_path.read_bytes()) == b'{"ok":1}'
+    assert (home / "pages" / f"{uid}.files" / "other.json").read_bytes() == b'{"ok":1}'

@@ -544,13 +544,13 @@ class Worker:
         content = report.outputs.get("result.json")
         if loaded and error is None and report.outputs:
             uid = uuid7().hex
-            if content is not None:
-                pages.save(self.directory, uid, content)
-                digest_source = content
-                total_size = len(content)
-            else:
-                digest_source = b"".join(report.outputs[k] for k in sorted(report.outputs))
-                total_size = len(digest_source)
+            digest_source = (
+                content
+                if content is not None
+                else b"".join(report.outputs[k] for k in sorted(report.outputs))
+            )
+            total_size = len(digest_source)
+            pages.save(self.directory, uid, digest_source)
             others = {k: v for k, v in report.outputs.items() if k != "result.json"}
             if others:
                 folder = self.directory / "pages" / f"{uid}.files"

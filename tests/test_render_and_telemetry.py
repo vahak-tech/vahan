@@ -345,3 +345,39 @@ def test_heartbeat_and_pairing_populate_network_and_purge_mode(
     payload = json.loads(hb.model_dump_json())
     assert payload["purge_mode"] == "off"
     assert payload["network"]["local_ip"] == "192.168.1.44"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_pump_records_script_log_messages(caplog):
+    import json
+    import logging
+
+    from vahan.sandbox.manager import RunReport
+
+    class DummyProcess:
+        def __init__(self, lines):
+            self._lines = iter(lines)
+            self.stdout = self
+            self.stdin = self
+
+        async def readline(self):
+            return next(self._lines, b"")
+
+        def write(self, _data):
+            pass
+
+        async def drain(self):
+            pass
+
+    manager = SandboxManager(Gate(), config.Settings)
+    report = RunReport()
+    lines = [
+        json.dumps({"t": "log", "message": "parsed 4 items"}).encode() + b"\n",
+        json.dumps({"t": "done"}).encode() + b"\n",
+    ]
+    with caplog.at_level(logging.INFO, logger="vahan"):
+        await manager._pump(DummyProcess(lines), report, {}, BundleLimits(
+            memory_mb=64, cpus=0.5, pids=32, timeout_s=30, output_bytes=1000
+        ), None)
+    assert report.logs == ["parsed 4 items"]
+    assert "script: parsed 4 items" in caplog.text
