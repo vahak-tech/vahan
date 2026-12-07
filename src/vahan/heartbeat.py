@@ -18,12 +18,15 @@ def build(
     directory: Path,
     active_attempt_id=None,
     sandbox: SandboxStatus | None = None,
+    *,
+    paused: bool | None = None,
 ) -> HeartbeatRequest:
     return HeartbeatRequest(
         at=datetime.now(timezone.utc),
         cpu_percent=psutil.cpu_percent(interval=None),
         ram_percent=psutil.virtual_memory().percent,
         active_attempt_id=active_attempt_id,
+        paused=paused,
         disk_free_bytes=shutil.disk_usage(directory).free,
         network=pairing.local_network(),
         purge_mode=PurgeMode.off,

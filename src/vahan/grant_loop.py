@@ -167,10 +167,14 @@ class Worker:
 
     async def _beat(self) -> None:
         request = heartbeat.build(
-            config.load(self.directory), self.directory, self.active, self.manager.status
+            config.load(self.directory),
+            self.directory,
+            self.active,
+            self.manager.status,
+            paused=self.paused,
         )
         try:
-            await self.client.heartbeat(request)
+            answer = await self.client.heartbeat(request)
         except Unreachable as problem:
             log.info("heartbeat not delivered: %s", problem)
         except DeviceRevoked:
@@ -181,6 +185,12 @@ class Worker:
             if problem.status == 401 and not self._reload_token():
                 raise
             log.warning("heartbeat refused: %s", problem)
+        else:
+            if answer.paused is not None and answer.paused != self.paused:
+                self.paused = answer.paused
+                config.update(self.directory, paused=self.paused)
+                log.info("the pilot %sd this device", "pause" if self.paused else "resume")
+                self.wake.set()
 
     async def _heartbeats(self) -> None:
         while True:
@@ -515,6 +525,7 @@ class Worker:
                 continue
             if absolute.startswith(("http://", "https://")) and len(absolute) <= 2048:
                 endpoints.append(absolute)
+        final = final_url[:2048] if final_url and final_url != url else None
         page = None
         content = report.outputs.get("result.json")
         if loaded and error is None and report.outputs:
@@ -532,11 +543,10 @@ class Worker:
                 folder.mkdir(parents=True, exist_ok=True, mode=0o700)
                 for name, data in others.items():
                     (folder / Path(name).name).write_bytes(data)
-            final = final_url if final_url != url else None
             page = PageRecord(
                 uid=uid,
                 url=url,
-                final_url=final[:2048] if final else None,
+                final_url=final,
                 http_status=status_code,
                 error=None,
                 fetched_at=datetime.now(timezone.utc),
@@ -547,6 +557,7 @@ class Worker:
             status=status,
             http_status=status_code,
             error=error[:500] if error else None,
+            final_url=final,
             retry_after_s=retry if status_code in (429, 503) else None,
             signal=self._signal(url, status_code, final_url, challenge) if loaded else None,
             duration_ms=duration_ms,

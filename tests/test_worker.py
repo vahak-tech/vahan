@@ -36,6 +36,8 @@ class ScriptedServer:
         self.revoked = False
         self.bundle_requests = 0
         self.signature = SIGNATURE
+        self.paused = False
+        self.heartbeats: list[dict] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -70,7 +72,8 @@ class ScriptedServer:
         if path.endswith("/ack"):
             self.acks.append((path.split("/")[3], body))
             return httpx.Response(204)
-        return httpx.Response(200, json={"server_time": "2026-11-29T10:00:00Z"})
+        self.heartbeats.append(body)
+        return httpx.Response(200, json={"server_time": "2026-11-29T10:00:00Z", "paused": self.paused})
 
 
 def grant(url, *, resumed=False, wait_ms=0, valid_for_ms=60_000, attempt_id=None, **extra):
@@ -449,3 +452,39 @@ async def test_a_redirect_hop_is_checked_against_the_gate_and_the_bundle_hosts(r
     server.grants.append(grant(site.url("/a")))
     await worker.step()
     assert seen == {"same": None, "other": "host_not_allowed"}
+
+
+async def test_heartbeat_reconciles_paused_state_with_server(rig):
+    worker, server, home = rig
+    server.paused = True
+    await worker._beat()
+    assert worker.paused is True
+    assert config.load(home).paused is True
+    assert server.heartbeats[-1]["paused"] is False
+
+    worker.wake.clear()
+    server.paused = False
+    await worker._beat()
+    assert worker.paused is False
+    assert config.load(home).paused is False
+    assert worker.wake.is_set()
+
+
+async def test_redirect_refusal_sends_final_url_without_page(rig, site):
+    worker, server, _ = rig
+
+    async def redirected_refusal(**_):
+        return RunReport(
+            navigations=1,
+            nav={"status": 429, "final_url": "https://cdn.other.example/limit", "bytes": 0, "challenge": False},
+            stats=Stats(bytes_in=0),
+        )
+
+    worker.manager.behave = redirected_refusal
+    server.grants.append(grant(site.url("/start")))
+    await worker.step()
+    result = server.results[0][1]
+    assert result["status"] == "failed"
+    assert result["http_status"] == 429
+    assert result["final_url"] == "https://cdn.other.example/limit"
+    assert "page" not in result
