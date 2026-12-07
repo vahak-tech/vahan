@@ -30,6 +30,8 @@ class Policy:
     max_pids: int = 256
     max_run_s: int = 120
     max_output_bytes: int = 50_000_000
+    purge_mode: str = "off"
+    purge_after_hours: int = 24
 
 
 @dataclass(frozen=True)
@@ -85,12 +87,16 @@ def _check_policy(data: object) -> Policy:
     if not isinstance(domains, list | tuple) or not all(isinstance(d, str) for d in domains):
         raise ConfigError("policy.allowed_domains must be a list of host names")
     values["allowed_domains"] = tuple(d.strip().rstrip(".").lower() for d in domains)
-    for name in ("max_memory_mb", "max_cpus", "max_pids", "max_run_s", "max_output_bytes"):
+    for name in ("max_memory_mb", "max_cpus", "max_pids", "max_run_s", "max_output_bytes", "purge_after_hours"):
         value = values.get(name)
         if name in values and (
             isinstance(value, bool) or not isinstance(value, int | float) or value <= 0
         ):
             raise ConfigError(f"policy.{name} must be a positive number")
+    if "purge_mode" in values and values["purge_mode"] not in ("off", "reactive", "periodic"):
+        raise ConfigError("policy.purge_mode must be off, reactive, or periodic")
+    if "purge_after_hours" in values:
+        values["purge_after_hours"] = int(values["purge_after_hours"])
     return Policy(**values)
 
 

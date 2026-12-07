@@ -37,7 +37,12 @@ class ScriptedServer:
         self.bundle_requests = 0
         self.signature = SIGNATURE
         self.paused = False
+        self.want_content = False
         self.heartbeats: list[dict] = []
+        self.relays: list[tuple[str, str | None, bytes]] = []
+        self.content_uploads: list[tuple[str, bytes]] = []
+        self.purge_acks: list[tuple[str, dict]] = []
+        self.purged_notices: list[list[str]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -54,6 +59,30 @@ class ScriptedServer:
                 content=ARCHIVE,
                 headers={"X-Vahak-Signature": base64.b64encode(self.signature.encode()).decode()},
             )
+        if path.startswith("/v1/relay/"):
+            req_id = path.split("/")[3]
+            self.relays.append((req_id, request.headers.get("X-Vahak-Page-Uid"), request.content))
+            digest = __import__("hashlib").sha256(request.content).hexdigest()
+            return httpx.Response(
+                200,
+                json={"received_bytes": len(request.content), "content_hash": f"sha256:{digest}"},
+            )
+        if path.startswith("/v1/pages/") and path.endswith("/content"):
+            page_id = path.split("/")[3]
+            self.content_uploads.append((page_id, request.content))
+            return httpx.Response(
+                200,
+                json={"page_id": page_id, "stored_locations": ["s3"], "deleted_local": False},
+            )
+        if path == "/v1/pages/purged":
+            body = json.loads(request.content or b"{}")
+            self.purged_notices.append(body["client_uids"])
+            return httpx.Response(204)
+        if path.startswith("/v1/purges/") and path.endswith("/ack"):
+            purge_id = path.split("/")[3]
+            body = json.loads(request.content or b"{}")
+            self.purge_acks.append((purge_id, body))
+            return httpx.Response(204)
         body = json.loads(request.content or b"{}")
         self.log.append(path)
         if path == "/v1/attempts/next":
@@ -68,7 +97,10 @@ class ScriptedServer:
                     self.result_status, json={"error": {"code": code, "message": "no"}}
                 )
             self.results.append((path.split("/")[3], body))
-            return httpx.Response(200, json={"want_content": False})
+            page_id = str(uuid4()) if self.want_content else None
+            return httpx.Response(
+                200, json={"page_id": page_id, "want_content": self.want_content}
+            )
         if path.endswith("/ack"):
             self.acks.append((path.split("/")[3], body))
             return httpx.Response(204)
@@ -532,3 +564,87 @@ async def test_non_result_outputs_still_write_compressed_page_archive(rig, site)
     assert gz_path.exists()
     assert gzip.decompress(gz_path.read_bytes()) == b'{"ok":1}'
     assert (home / "pages" / f"{uid}.files" / "other.json").read_bytes() == b'{"ok":1}'
+
+
+async def test_reactive_want_content_uploads_and_reactive_purge(rig, site):
+    worker, server, home = rig
+    server.want_content = True
+    config.set_policy(home, purge_mode="reactive")
+    server.grants.append(grant(site.url("/a")))
+    await worker.step()
+
+    assert len(server.content_uploads) == 1
+    assert server.content_uploads[0][1] == b"<html><body>ok</body></html>"
+    uid = server.results[0][1]["page"]["uid"]
+    assert not (home / "pages" / f"{uid}.gz").exists()
+    assert server.purged_notices == [[uid]]
+    assert worker.store.pending_uploads() == []
+
+
+async def test_fetch_page_push_pages_and_purge_pages_commands(rig):
+    from vahan import pages
+
+    worker, server, home = rig
+    uid1 = "page_one_uid"
+    uid2 = "page_two_uid"
+    pages.save(home, uid1, b'{"n":1}')
+    pages.save(home, uid2, b'{"n":2}')
+
+    req_id = str(uuid4())
+    p1 = str(uuid4())
+    await worker.handle_event(
+        "command",
+        command("fetch_page", {"request_id": req_id, "page_id": p1, "client_uid": uid1}),
+    )
+    assert server.relays == [(req_id, uid1, b'{"n":1}')]
+    assert server.acks[-1][1] == {"status": "completed"}
+
+    push_req = str(uuid4())
+    await worker.handle_event(
+        "command",
+        command(
+            "push_pages",
+            {
+                "request_id": push_req,
+                "pages": [{"page_id": p1, "client_uid": uid1}],
+                "delete_after": True,
+            },
+        ),
+    )
+    assert server.content_uploads == [(p1, b'{"n":1}')]
+    assert not (home / "pages" / f"{uid1}.gz").exists()
+    assert server.purged_notices == [[uid1]]
+    assert server.acks[-1][1] == {"status": "completed"}
+
+    purge_id = str(uuid4())
+    await worker.handle_event(
+        "command",
+        command(
+            "purge_pages",
+            {"purge_request_id": purge_id, "client_uids": [uid2, "missing_uid"]},
+        ),
+    )
+    assert not (home / "pages" / f"{uid2}.gz").exists()
+    assert server.purge_acks == [
+        (purge_id, {"deleted_uids": [uid2], "missing_uids": ["missing_uid"]})
+    ]
+    assert server.acks[-1][1] == {"status": "completed"}
+
+
+async def test_periodic_purge_deletes_stale_local_pages(rig):
+    import os
+    import time
+
+    from vahan import pages
+
+    worker, server, home = rig
+    config.set_policy(home, purge_mode="periodic", purge_after_hours=1)
+    old_path = pages.save(home, "old_uid", b"old")
+    old_ts = time.time() - 7200
+    os.utime(old_path, (old_ts, old_ts))
+    fresh_path = pages.save(home, "fresh_uid", b"fresh")
+
+    await worker._purge_stale()
+    assert not old_path.exists()
+    assert fresh_path.exists()
+    assert server.purged_notices == [["old_uid"]]

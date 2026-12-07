@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 from pydantic import ValidationError
 from uuid6 import uuid7
 
-from vahak_protocol.common import AttemptKind, CommandType
+from vahak_protocol.common import AttemptKind, CommandType, PurgeMode
 from vahak_protocol.errors import ErrorCode
 from vahak_protocol.events import (
     AbortPayload,
@@ -22,6 +22,8 @@ from vahak_protocol.events import (
     EventName,
     SourceState,
 )
+from vahak_protocol.purge import PurgeAckRequest, PurgePagesPayload
+from vahak_protocol.relay import FetchPagePayload, PushPagesPayload
 from vahak_protocol.jobs import (
     ERROR_BUNDLE_REJECTED,
     ERROR_EXTRA_NAVIGATION,
@@ -94,6 +96,7 @@ class Worker:
         if self.paused:
             self._paused_event.set()
         self._answered: dict[str, tuple[AckStatus, str | None]] = {}
+        self._running_commands: set[str] = set()
         self._refusals: dict[str, int] = {}
         self._crawl_delay: float | None = None
         self._failures = 0
@@ -155,6 +158,17 @@ class Worker:
                     "sandbox is now %s: %s", self.manager.status.status.value, self.manager.reason
                 )
                 await self._beat()
+            await self._purge_stale()
+
+    async def _purge_stale(self) -> None:
+        policy = config.load(self.directory).policy
+        if policy.purge_mode != PurgeMode.periodic.value:
+            return
+        stale = pages.list_stale(self.directory, policy.purge_after_hours * 3600)
+        deleted = [uid for uid in stale if pages.delete(self.directory, uid)]
+        if deleted:
+            with contextlib.suppress(Unreachable, ServerError):
+                await self.client.report_purged(deleted)
 
     def _reload_token(self) -> bool:
         """After a 401: another `vahan` command may have rotated the token."""
@@ -254,10 +268,10 @@ class Worker:
         return 0
 
     async def flush(self) -> bool:
-        """Report everything in the outbox. False if the server could not take it."""
+        """Report everything in the outbox and upload requested page bodies."""
         for attempt_id, body in self.store.pending():
             try:
-                await self.client.report(attempt_id, body)
+                answer = await self.client.report(attempt_id, body)
             except DeviceRevoked:
                 raise
             except Unreachable as problem:
@@ -272,7 +286,44 @@ class Worker:
                     log.info("result kept for later: %s", problem)
                     return False
                 log.warning("the server did not take a result: %s", problem)
+            else:
+                if answer.want_content and answer.page_id is not None:
+                    uid = (json.loads(body).get("page") or {}).get("uid")
+                    if isinstance(uid, str) and uid:
+                        self.store.add_upload(str(answer.page_id), uid)
             self.store.delivered(attempt_id)
+
+        for page_id, uid in self.store.pending_uploads():
+            raw = pages.load(self.directory, uid)
+            if raw is None:
+                self.store.uploaded(page_id)
+                continue
+            try:
+                uploaded = await self.client.upload_page_content(page_id, raw)
+            except DeviceRevoked:
+                raise
+            except Unreachable as problem:
+                log.info("page upload kept for later: %s", problem)
+                return False
+            except ServerError as problem:
+                if problem.status == 401:
+                    if self._reload_token():
+                        return False
+                    raise
+                if problem.status not in FINAL_REJECTIONS:
+                    log.info("page upload kept for later: %s", problem)
+                    return False
+                log.warning("the server did not take a page upload: %s", problem)
+            else:
+                if (
+                    config.load(self.directory).policy.purge_mode == PurgeMode.reactive.value
+                    and uploaded.stored_locations
+                    and pages.delete(self.directory, uid)
+                    and not uploaded.deleted_local
+                ):
+                    with contextlib.suppress(Unreachable, ServerError):
+                        await self.client.report_purged([uid])
+            self.store.uploaded(page_id)
         return True
 
     # --- one attempt ------------------------------------------------------------
@@ -630,15 +681,114 @@ class Worker:
             if self.active == attempt_id:
                 self._abort.set()
         else:
-            # The set is closed. A proxy and page relay come after this version.
+            # The set is closed. A proxy comes after this version.
             return AckStatus.failed, "unsupported"
         return AckStatus.completed, None
+
+    async def _run_async_command(self, command: Command) -> tuple[AckStatus, str | None] | None:
+        if command.expires_at <= datetime.now(timezone.utc):
+            return AckStatus.failed, "expired"
+        if command.type == CommandType.fetch_page.value:
+            try:
+                payload = FetchPagePayload.model_validate(command.payload)
+            except ValidationError:
+                return AckStatus.failed, "invalid_payload"
+            raw = pages.load(self.directory, payload.client_uid)
+            if raw is None:
+                return AckStatus.failed, "page_not_found"
+            try:
+                await self.client.upload_relay(
+                    payload.request_id, raw, client_uid=payload.client_uid
+                )
+            except DeviceRevoked:
+                raise
+            except Unreachable as problem:
+                log.info("relay upload failed: %s", problem)
+                return None
+            except ServerError as problem:
+                return AckStatus.failed, str(problem)[:200]
+            return AckStatus.completed, None
+        if command.type == CommandType.push_pages.value:
+            try:
+                payload = PushPagesPayload.model_validate(command.payload)
+            except ValidationError:
+                return AckStatus.failed, "invalid_payload"
+            reactive = config.load(self.directory).policy.purge_mode == PurgeMode.reactive.value
+            purged: list[str] = []
+            for item in payload.pages:
+                raw = pages.load(self.directory, item.client_uid)
+                if raw is None:
+                    continue
+                try:
+                    uploaded = await self.client.upload_page_content(
+                        item.page_id, raw, relay_request_id=payload.request_id
+                    )
+                except DeviceRevoked:
+                    raise
+                except Unreachable as problem:
+                    log.info("push upload interrupted: %s", problem)
+                    return None
+                except ServerError as problem:
+                    if problem.status in FINAL_REJECTIONS:
+                        continue
+                    return AckStatus.failed, str(problem)[:200]
+                if (
+                    (payload.delete_after or reactive)
+                    and uploaded.stored_locations
+                    and pages.delete(self.directory, item.client_uid)
+                    and not uploaded.deleted_local
+                ):
+                    purged.append(item.client_uid)
+            if purged:
+                with contextlib.suppress(Unreachable, ServerError):
+                    await self.client.report_purged(purged)
+            return AckStatus.completed, None
+        if command.type == CommandType.purge_pages.value:
+            try:
+                payload = PurgePagesPayload.model_validate(command.payload)
+            except ValidationError:
+                return AckStatus.failed, "invalid_payload"
+            deleted_uids: list[str] = []
+            missing_uids: list[str] = []
+            for uid in payload.client_uids:
+                if pages.delete(self.directory, uid):
+                    deleted_uids.append(uid)
+                else:
+                    missing_uids.append(uid)
+            try:
+                await self.client.ack_purge(
+                    payload.purge_request_id,
+                    PurgeAckRequest(deleted_uids=deleted_uids, missing_uids=missing_uids),
+                )
+            except DeviceRevoked:
+                raise
+            except (Unreachable, ServerError) as problem:
+                log.info("purge ack failed: %s", problem)
+                return None
+            return AckStatus.completed, None
+        return None
 
     async def _run_command(self, command: Command) -> None:
         # Resent until acked, so one that already ran is only acked again.
         key = str(command.id)
+        if key in self._running_commands:
+            return
         if key not in self._answered:
-            self._answered[key] = self._apply(command)
+            if command.type in (
+                CommandType.fetch_page.value,
+                CommandType.push_pages.value,
+                CommandType.purge_pages.value,
+            ):
+                self._running_commands.add(key)
+                try:
+                    outcome = await self._run_async_command(command)
+                finally:
+                    self._running_commands.discard(key)
+                if outcome is None:
+                    return
+                self._answered[key] = outcome
+            else:
+                self._answered[key] = self._apply(command)
         try:
             await self.client.ack(command.id, *self._answered[key])
         except DeviceRevoked:

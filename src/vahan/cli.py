@@ -355,6 +355,7 @@ def _show_policy(rules: config.Policy) -> None:
     typer.echo(f"Execution:      {'on' if rules.execution else 'off'}")
     typer.echo("Domains:        " + (", ".join(rules.allowed_domains) or "any public site"))
     typer.echo("Private network: " + ("refused" if rules.refuse_private_network else "ALLOWED"))
+    typer.echo(f"Purge mode:     {rules.purge_mode} ({rules.purge_after_hours}h)")
 
 
 @policy_app.command("show")
@@ -371,6 +372,12 @@ def policy_set(
     any_domain: bool = typer.Option(False, "--any-domain", help="Clear the domain list."),
     private_network: str = typer.Option(
         None, help="refuse (the default) or allow requests to private and local addresses"
+    ),
+    purge_mode: str = typer.Option(
+        None, help="off, reactive (delete after offload), or periodic (delete after hours)"
+    ),
+    purge_after_hours: int = typer.Option(
+        None, min=1, help="With periodic purge: hours to keep local pages."
     ),
 ) -> None:
     """Change your rules. A running Vahan applies them from its next request."""
@@ -395,6 +402,12 @@ def policy_set(
         changes["allowed_domains"] = []
     elif allow_domain:
         changes["allowed_domains"] = list(allow_domain)
+    if purge_mode is not None:
+        if purge_mode not in ("off", "reactive", "periodic"):
+            _fail("--purge-mode takes off, reactive, or periodic")
+        changes["purge_mode"] = purge_mode
+    if purge_after_hours is not None:
+        changes["purge_after_hours"] = purge_after_hours
     try:
         _show_policy(config.set_policy(config.home(), **changes))
     except config.ConfigError as problem:

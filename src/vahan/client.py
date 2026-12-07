@@ -25,6 +25,8 @@ from vahak_protocol.pairing import (
     PairingRequestResponse,
     TokenRotateResponse,
 )
+from vahak_protocol.purge import PurgeAckRequest, PurgedLocalNotice
+from vahak_protocol.relay import PageContentUploadResponse, RelayUploadResponse
 from vahak_protocol.sandbox import BUNDLE_SIGNATURE_HEADER
 from vahak_protocol.version import PROTOCOL_HEADER, PROTOCOL_VERSION
 
@@ -126,14 +128,22 @@ class Client:
         await self.http.aclose()
 
     async def _send(
-        self, method: str, path: str, body: BaseModel | str | None = None
+        self,
+        method: str,
+        path: str,
+        body: BaseModel | str | bytes | None = None,
+        *,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
-        content, headers = None, {}
-        if body is not None:
+        content, merged = None, dict(headers or {})
+        if isinstance(body, bytes):
+            content = body
+            merged.setdefault("Content-Type", "application/octet-stream")
+        elif body is not None:
             content = body if isinstance(body, str) else body.model_dump_json(exclude_none=True)
-            headers["Content-Type"] = "application/json"
+            merged.setdefault("Content-Type", "application/json")
         try:
-            response = await self.http.request(method, path, content=content, headers=headers)
+            response = await self.http.request(method, path, content=content, headers=merged)
         except httpx.HTTPError as problem:
             raise Unreachable(f"{type(problem).__name__}: {problem}") from None
         if response.status_code >= 400:
@@ -142,8 +152,10 @@ class Client:
             raise Unreachable("the server answered with a redirect. Check the server address.")
         return response
 
-    async def _model(self, model, method: str, path: str, body=None):
-        response = await self._send(method, path, body)
+    async def _model(
+        self, model, method: str, path: str, body=None, *, headers: dict[str, str] | None = None
+    ):
+        response = await self._send(method, path, body, headers=headers)
         try:
             return model.model_validate_json(response.content)
         except ValidationError:
@@ -192,3 +204,30 @@ class Client:
             f"/v1/commands/{command_id}/ack",
             CommandAckRequest(status=status, detail=detail),
         )
+
+    async def upload_relay(
+        self, request_id, content: bytes, client_uid: str | None = None
+    ) -> RelayUploadResponse:
+        headers = {"X-Vahak-Page-Uid": client_uid} if client_uid else {}
+        return await self._model(
+            RelayUploadResponse, "POST", f"/v1/relay/{request_id}", content, headers=headers
+        )
+
+    async def upload_page_content(
+        self, page_id, content: bytes, *, relay_request_id=None
+    ) -> PageContentUploadResponse:
+        headers = {"X-Vahak-Relay-Request": str(relay_request_id)} if relay_request_id else {}
+        return await self._model(
+            PageContentUploadResponse,
+            "POST",
+            f"/v1/pages/{page_id}/content",
+            content,
+            headers=headers,
+        )
+
+    async def ack_purge(self, purge_request_id, body: PurgeAckRequest) -> None:
+        await self._send("POST", f"/v1/purges/{purge_request_id}/ack", body)
+
+    async def report_purged(self, client_uids: list[str]) -> None:
+        if client_uids:
+            await self._send("POST", "/v1/pages/purged", PurgedLocalNotice(client_uids=client_uids))

@@ -70,12 +70,13 @@ async def complete(
     name: str,
     confirm_key: Callable[[str], bool],
 ) -> config.Settings:
+    current = config.load(directory)
     done = await client.pairing_complete(
         PairingCompleteRequest(
             **identity(name),
             code=code.strip(),
             network=local_network(),
-            purge_mode=PurgeMode.off,
+            purge_mode=PurgeMode(current.policy.purge_mode),
         )
     )
     # Saved first: the code is spent, so the token must not be lost to a closed prompt.

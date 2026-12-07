@@ -29,7 +29,7 @@ def build(
         paused=paused,
         disk_free_bytes=shutil.disk_usage(directory).free,
         network=pairing.local_network(),
-        purge_mode=PurgeMode.off,
+        purge_mode=PurgeMode(settings.policy.purge_mode),
         sandbox=sandbox
         or SandboxStatus(
             status=SandboxState.unavailable, pinned_key_fingerprint=settings.pilot_key_fingerprint

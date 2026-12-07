@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempt_id TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS started (
     attempt_id TEXT PRIMARY KEY, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_uploads (
+    page_id TEXT PRIMARY KEY, client_uid TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, attempt_id TEXT NOT NULL,
     url TEXT NOT NULL, outcome TEXT NOT NULL, http_status INTEGER, bytes_in INTEGER);
@@ -56,6 +58,22 @@ class Store:
     def delivered(self, attempt_id: str) -> None:
         self._db.execute("DELETE FROM outbox WHERE attempt_id = ?", (attempt_id,))
         self._db.execute("DELETE FROM started WHERE attempt_id = ?", (attempt_id,))
+
+    def add_upload(self, page_id: str, client_uid: str) -> None:
+        self._db.execute(
+            "INSERT OR IGNORE INTO pending_uploads VALUES (?, ?, ?)",
+            (page_id, client_uid, _now()),
+        )
+
+    def pending_uploads(self) -> list[tuple[str, str]]:
+        return list(
+            self._db.execute(
+                "SELECT page_id, client_uid FROM pending_uploads ORDER BY created_at, rowid"
+            )
+        )
+
+    def uploaded(self, page_id: str) -> None:
+        self._db.execute("DELETE FROM pending_uploads WHERE page_id = ?", (page_id,))
 
     def log_request(
         self, attempt_id: str, url: str, outcome: str, http_status: int | None, bytes_in: int
