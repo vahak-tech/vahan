@@ -488,3 +488,23 @@ async def test_redirect_refusal_sends_final_url_without_page(rig, site):
     assert result["http_status"] == 429
     assert result["final_url"] == "https://cdn.other.example/limit"
     assert "page" not in result
+
+
+async def test_pause_while_waiting_releases_slot_immediately(rig, site):
+    import asyncio
+    import time
+
+    worker, server, _ = rig
+    attempt_id = str(uuid4())
+    server.grants.append(
+        grant(site.url("/wait"), attempt_id=attempt_id, wait_ms=5000, valid_for_ms=65_000)
+    )
+    began = time.monotonic()
+    running = asyncio.create_task(worker.step())
+    await asyncio.sleep(0.05)
+    await worker.handle_event("command", command("pause"))
+    await asyncio.wait_for(running, 1.5)
+    assert time.monotonic() - began < 1.5
+    assert server.results[0][0] == attempt_id
+    assert server.results[0][1]["status"] == "aborted"
+    assert site.requests == []

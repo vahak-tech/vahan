@@ -11,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from vahak_protocol.common import PurgeMode
-from vahak_protocol.sandbox import BundleLimits
+from vahak_protocol.sandbox import BundleLimits, SandboxState
 from vahan import cli, config, heartbeat, pairing
 from vahan.gate import Gate
 from vahan.sandbox import podman
@@ -267,6 +267,22 @@ async def test_manager_uses_browser_image_and_browser_podman_args(
     )
     assert seen_images == ["sha256:browser", "sha256:base"]
     assert seen_browser_flags == [True, False]
+    assert manager._set(SandboxState.ok, "ok").has_browser is True
+
+    manager.browser_image = None
+    assert manager._set(SandboxState.ok, "ok").has_browser is False
+    report = await manager.run(
+        bundle=b"zip",
+        entrypoint="s.py",
+        limits=limits,
+        endpoint="https://example.com",
+        params={},
+        hosts={"example.com"},
+        window_s=30,
+        hop=allow,
+        needs_browser=True,
+    )
+    assert report.error == "browser_unavailable"
 
 
 def test_cli_sandbox_install_with_browser_builds_and_saves_both_images(

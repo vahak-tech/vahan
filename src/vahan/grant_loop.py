@@ -90,6 +90,9 @@ class Worker:
         self.active: str | None = None
         self.wake = asyncio.Event()
         self._abort = asyncio.Event()
+        self._paused_event = asyncio.Event()
+        if self.paused:
+            self._paused_event.set()
         self._answered: dict[str, tuple[AckStatus, str | None]] = {}
         self._refusals: dict[str, int] = {}
         self._crawl_delay: float | None = None
@@ -188,6 +191,10 @@ class Worker:
         else:
             if answer.paused is not None and answer.paused != self.paused:
                 self.paused = answer.paused
+                if self.paused:
+                    self._paused_event.set()
+                else:
+                    self._paused_event.clear()
                 config.update(self.directory, paused=self.paused)
                 log.info("the pilot %sd this device", "pause" if self.paused else "resume")
                 self.wake.set()
@@ -271,10 +278,20 @@ class Worker:
     # --- one attempt ------------------------------------------------------------
 
     async def _wait_or_abort(self, seconds: float) -> bool:
-        """True if the attempt was aborted while waiting."""
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self._abort.wait(), max(0, seconds))
-        return self._abort.is_set()
+        """True if the attempt was aborted or the device was paused before start."""
+        if self._abort.is_set() or self.paused:
+            return True
+        if seconds <= 0:
+            return False
+        abort_task = asyncio.create_task(self._abort.wait())
+        pause_task = asyncio.create_task(self._paused_event.wait())
+        try:
+            await asyncio.wait({abort_task, pause_task}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            abort_task.cancel()
+            pause_task.cancel()
+            await asyncio.gather(abort_task, pause_task, return_exceptions=True)
+        return self._abort.is_set() or self.paused
 
     def _keep(self, attempt_id: str, result: AttemptResultRequest) -> None:
         self.store.add_result(attempt_id, result.model_dump_json(exclude_none=True))
@@ -318,13 +335,10 @@ class Worker:
         bundle = self._bundle_path(grant.instruction.sha256).read_bytes()
 
         deadline = time.monotonic() + grant.valid_for_ms / 1000
-        aborted = await self._wait_or_abort(grant.wait_ms / 1000)
-        while self.paused and not aborted and time.monotonic() < deadline:
-            aborted = await self._wait_or_abort(0.2)
-        if aborted:
+        if await self._wait_or_abort(grant.wait_ms / 1000):
             self._keep(attempt_id, AttemptResultRequest(status=ResultStatus.aborted))
             return
-        if self.paused or deadline - time.monotonic() < MIN_VALID_S:
+        if deadline - time.monotonic() < MIN_VALID_S:
             # The slot has run out. Asking again returns this attempt with a new one.
             return
 
@@ -597,6 +611,10 @@ class Worker:
             return AckStatus.failed, "expired"
         if command.type in (CommandType.pause.value, CommandType.resume.value):
             self.paused = command.type == CommandType.pause.value
+            if self.paused:
+                self._paused_event.set()
+            else:
+                self._paused_event.clear()
             config.update(self.directory, paused=self.paused)
             log.info("the pilot %sd this device", command.type)
             self.wake.set()

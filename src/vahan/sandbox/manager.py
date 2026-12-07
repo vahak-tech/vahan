@@ -126,6 +126,7 @@ class SandboxManager:
             image_digest=image,
             limits_enforced=enforced or LimitsEnforced(),
             pinned_key_fingerprint=settings.pilot_key_fingerprint,
+            has_browser=bool(getattr(self, "browser_image", None)),
         )
         return self.status
 
@@ -198,11 +199,11 @@ class SandboxManager:
         needs_browser: bool = False,
     ) -> RunReport:
         settings = self._settings()
-        image = (
-            settings.browser_image
-            if needs_browser and getattr(self, "browser_image", None)
-            else settings.runtime_image
-        )
+        if needs_browser and not getattr(self, "browser_image", None):
+            return RunReport(
+                error="browser_unavailable", message="this device has no browser runtime image"
+            )
+        image = settings.browser_image if needs_browser else settings.runtime_image
         return await self._run_container(
             limits, bundle=bundle, entrypoint=entrypoint, endpoint=endpoint, params=params,
             hosts=hosts, window_s=window_s, hop=hop, image=image, needs_browser=needs_browser,
