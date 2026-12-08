@@ -653,3 +653,49 @@ async def test_periodic_purge_deletes_stale_local_pages(rig):
     assert not old_path.exists()
     assert fresh_path.exists()
     assert server.purged_notices == [["old_uid"]]
+
+
+async def test_rotate_pilot_key_command_verifies_updates_and_rejects_bad_signature(rig):
+    from vahak_protocol.sandbox import pilot_key_rotation_payload
+
+    worker, server, home = rig
+    new_pilot = Pilot()
+    issued_at = datetime.now(timezone.utc)
+    bad_sig = base64.b64encode(
+        new_pilot.private.sign(pilot_key_rotation_payload(ORG, new_pilot.public, issued_at))
+    ).decode("ascii")
+    await worker.handle_event(
+        "command",
+        command(
+            "rotate_pilot_key",
+            {
+                "new_public_key": new_pilot.public,
+                "signature": bad_sig,
+                "issued_at": issued_at.isoformat(),
+            },
+        ),
+    )
+    assert server.acks[-1][1]["status"] == "failed"
+    assert server.acks[-1][1]["detail"] == "invalid_signature"
+    assert config.load(home).pilot_public_key == PILOT.public
+
+    valid_sig = base64.b64encode(
+        PILOT.private.sign(pilot_key_rotation_payload(ORG, new_pilot.public, issued_at))
+    ).decode("ascii")
+    await worker.handle_event(
+        "command",
+        command(
+            "rotate_pilot_key",
+            {
+                "new_public_key": new_pilot.public,
+                "signature": valid_sig,
+                "issued_at": issued_at.isoformat(),
+            },
+        ),
+    )
+    assert server.acks[-1][1] == {"status": "completed"}
+    updated = config.load(home)
+    assert updated.pilot_public_key == new_pilot.public
+    assert updated.pilot_key_fingerprint == new_pilot.fingerprint
+    assert worker.manager.status.pinned_key_fingerprint == new_pilot.fingerprint
+    assert server.heartbeats[-1]["sandbox"]["pinned_key_fingerprint"] == new_pilot.fingerprint

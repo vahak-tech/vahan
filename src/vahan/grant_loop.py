@@ -1,6 +1,7 @@
 """Ask for an attempt, wait, run it, report it. One at a time."""
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -9,7 +10,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+from uuid import UUID
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import ValidationError
 from uuid6 import uuid7
 
@@ -20,6 +24,7 @@ from vahak_protocol.events import (
     AckStatus,
     Command,
     EventName,
+    RotatePilotKeyPayload,
     SourceState,
 )
 from vahak_protocol.jobs import (
@@ -34,7 +39,13 @@ from vahak_protocol.jobs import (
 )
 from vahak_protocol.purge import PurgeAckRequest, PurgePagesPayload
 from vahak_protocol.relay import FetchPagePayload, PushPagesPayload
-from vahak_protocol.sandbox import SandboxState, SandboxStatus, SandboxSummary
+from vahak_protocol.sandbox import (
+    SandboxState,
+    SandboxStatus,
+    SandboxSummary,
+    key_fingerprint,
+    pilot_key_rotation_payload,
+)
 from vahak_protocol.sync import PageRecord
 from vahan import config, heartbeat, pages, sse
 from vahan.client import Client, DeviceRevoked, NoGrant, ServerError, Unreachable
@@ -682,6 +693,34 @@ class Worker:
                 del self._aborted[next(iter(self._aborted))]
             if self.active == attempt_id:
                 self._abort.set()
+        elif command.type == CommandType.rotate_pilot_key.value:
+            try:
+                payload = RotatePilotKeyPayload.model_validate(command.payload)
+            except ValidationError:
+                return AckStatus.failed, "invalid_payload"
+            settings = config.load(self.directory)
+            if not settings.pilot_public_key or not settings.org_id:
+                return AckStatus.failed, "no_pinned_key"
+            try:
+                new_fp = key_fingerprint(payload.new_public_key)
+                current_raw = base64.b64decode(settings.pilot_public_key, validate=True)
+                sig_raw = base64.b64decode(payload.signature, validate=True)
+                signed = pilot_key_rotation_payload(
+                    UUID(settings.org_id), payload.new_public_key, payload.issued_at
+                )
+                Ed25519PublicKey.from_public_bytes(current_raw).verify(sig_raw, signed)
+            except (InvalidSignature, ValueError):
+                return AckStatus.failed, "invalid_signature"
+            config.update(
+                self.directory,
+                pilot_public_key=payload.new_public_key,
+                pilot_key_fingerprint=new_fp,
+            )
+            self.manager.status = self.manager.status.model_copy(
+                update={"pinned_key_fingerprint": new_fp}
+            )
+            log.info("rotated pinned pilot key to %s", new_fp)
+            self.wake.set()
         else:
             # The set is closed. A proxy comes after this version.
             return AckStatus.failed, "unsupported"
@@ -797,3 +836,9 @@ class Worker:
             raise
         except (Unreachable, ServerError) as problem:
             log.info("ack not delivered: %s", problem)
+        else:
+            if (
+                command.type == CommandType.rotate_pilot_key.value
+                and self._answered[key][0] == AckStatus.completed
+            ):
+                await self._beat()
