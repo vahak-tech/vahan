@@ -9,12 +9,16 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.13"]
     steps:
+      - name: Preserve LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf input
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
@@ -25,6 +29,8 @@ jobs:
       - run: uv run pytest -q
       - run: uv run python tools/check_wheel.py --python ${{ matrix.python }}
 
+  # Real Linux cgroupsv2 container tests stay on Ubuntu 24.04; cross-platform
+  # Podman CLI, Podman Machine, and Windows lock tests run in the test matrix.
   sandbox:
     runs-on: ubuntu-24.04
     steps:
@@ -52,6 +58,5 @@ jobs:
         with:
           python-version: "3.10"
       - run: uv sync
-      - run: |
-          uv export --no-emit-workspace --no-hashes --no-dev -o requirements.txt
-          uv run pip-audit -r requirements.txt --no-deps --disable-pip
+      - run: uv export --no-emit-workspace --no-hashes --no-dev -o requirements.txt
+      - run: uv run pip-audit -r requirements.txt --no-deps --disable-pip
