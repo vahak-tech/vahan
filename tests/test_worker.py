@@ -98,14 +98,14 @@ class ScriptedServer:
                 )
             self.results.append((path.split("/")[3], body))
             page_id = str(uuid4()) if self.want_content else None
-            return httpx.Response(
-                200, json={"page_id": page_id, "want_content": self.want_content}
-            )
+            return httpx.Response(200, json={"page_id": page_id, "want_content": self.want_content})
         if path.endswith("/ack"):
             self.acks.append((path.split("/")[3], body))
             return httpx.Response(204)
         self.heartbeats.append(body)
-        return httpx.Response(200, json={"server_time": "2026-11-29T10:00:00Z", "paused": self.paused})
+        return httpx.Response(
+            200, json={"server_time": "2026-11-29T10:00:00Z", "paused": self.paused}
+        )
 
 
 def grant(url, *, resumed=False, wait_ms=0, valid_for_ms=60_000, attempt_id=None, **extra):
@@ -322,7 +322,7 @@ async def test_commands_are_deduplicated_and_unknown_ones_refused(rig):
     await worker.handle_event("command", pause)  # resent: acked again, not run again
     assert not worker.paused
     await worker.handle_event("command", command("self_destruct"))
-    await worker.handle_event("command", command("set_proxy", {"proxy_url": "http://x"}))
+    await worker.handle_event("command", command("teleport", {"target": "mars"}))
     await worker.handle_event("command", command("pause", minutes=-1))
     assert [a[1] for a in server.acks] == [
         {"status": "completed"},
@@ -508,7 +508,12 @@ async def test_redirect_refusal_sends_final_url_without_page(rig, site):
     async def redirected_refusal(**_):
         return RunReport(
             navigations=1,
-            nav={"status": 429, "final_url": "https://cdn.other.example/limit", "bytes": 0, "challenge": False},
+            nav={
+                "status": 429,
+                "final_url": "https://cdn.other.example/limit",
+                "bytes": 0,
+                "challenge": False,
+            },
             stats=Stats(bytes_in=0),
         )
 

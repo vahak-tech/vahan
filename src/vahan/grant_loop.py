@@ -22,8 +22,6 @@ from vahak_protocol.events import (
     EventName,
     SourceState,
 )
-from vahak_protocol.purge import PurgeAckRequest, PurgePagesPayload
-from vahak_protocol.relay import FetchPagePayload, PushPagesPayload
 from vahak_protocol.jobs import (
     ERROR_BUNDLE_REJECTED,
     ERROR_EXTRA_NAVIGATION,
@@ -34,6 +32,8 @@ from vahak_protocol.jobs import (
     ResultStatus,
     Signal,
 )
+from vahak_protocol.purge import PurgeAckRequest, PurgePagesPayload
+from vahak_protocol.relay import FetchPagePayload, PushPagesPayload
 from vahak_protocol.sandbox import SandboxState, SandboxStatus, SandboxSummary
 from vahak_protocol.sync import PageRecord
 from vahan import config, heartbeat, pages, sse
@@ -337,7 +337,9 @@ class Worker:
         abort_task = asyncio.create_task(self._abort.wait())
         pause_task = asyncio.create_task(self._paused_event.wait())
         try:
-            await asyncio.wait({abort_task, pause_task}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                {abort_task, pause_task}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
             abort_task.cancel()
             pause_task.cancel()

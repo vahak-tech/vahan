@@ -376,8 +376,12 @@ async def test_sandbox_pump_records_script_log_messages(caplog):
         json.dumps({"t": "done"}).encode() + b"\n",
     ]
     with caplog.at_level(logging.INFO, logger="vahan"):
-        await manager._pump(DummyProcess(lines), report, {}, BundleLimits(
-            memory_mb=64, cpus=0.5, pids=32, timeout_s=30, output_bytes=1000
-        ), None)
+        await manager._pump(
+            DummyProcess(lines),
+            report,
+            {},
+            BundleLimits(memory_mb=64, cpus=0.5, pids=32, timeout_s=30, output_bytes=1000),
+            None,
+        )
     assert report.logs == ["parsed 4 items"]
     assert "script: parsed 4 items" in caplog.text

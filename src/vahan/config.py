@@ -87,7 +87,14 @@ def _check_policy(data: object) -> Policy:
     if not isinstance(domains, list | tuple) or not all(isinstance(d, str) for d in domains):
         raise ConfigError("policy.allowed_domains must be a list of host names")
     values["allowed_domains"] = tuple(d.strip().rstrip(".").lower() for d in domains)
-    for name in ("max_memory_mb", "max_cpus", "max_pids", "max_run_s", "max_output_bytes", "purge_after_hours"):
+    for name in (
+        "max_memory_mb",
+        "max_cpus",
+        "max_pids",
+        "max_run_s",
+        "max_output_bytes",
+        "purge_after_hours",
+    ):
         value = values.get(name)
         if name in values and (
             isinstance(value, bool) or not isinstance(value, int | float) or value <= 0
