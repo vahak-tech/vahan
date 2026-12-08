@@ -397,7 +397,7 @@ class Worker:
 
         rules = config.load(self.directory).policy  # read now, so an edit applies at once
         if self.manager.status.status != SandboxState.ok:
-            # Nothing ran. Not billed, and the endpoint goes to a device whose lock works.
+            # Nothing ran; the endpoint stays pending for a device whose sandbox works.
             self._keep(
                 attempt_id,
                 AttemptResultRequest(status=ResultStatus.blocked, error=ERROR_SANDBOX_UNSAFE),
