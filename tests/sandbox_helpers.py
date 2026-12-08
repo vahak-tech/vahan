@@ -39,9 +39,15 @@ def resolve_test_image() -> str:
     binary = podman.find_binary()
     if binary:
         for candidate in (DEFAULT_TEST_IMAGE, INSTALLED_IMAGE):
-            done = subprocess.run(
-                [binary, "image", "inspect", candidate], capture_output=True, check=False
-            )
+            try:
+                done = subprocess.run(
+                    [binary, "image", "inspect", candidate],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                break
             if done.returncode == 0:
                 return candidate
     return DEFAULT_TEST_IMAGE
@@ -109,9 +115,15 @@ def podman_ready() -> bool:
     binary = podman.find_binary()
     if not binary:
         return False
-    done = subprocess.run(
-        [binary, "image", "inspect", TEST_IMAGE], capture_output=True, check=False
-    )
+    try:
+        done = subprocess.run(
+            [binary, "image", "inspect", TEST_IMAGE],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return done.returncode == 0
 
 
