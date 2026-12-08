@@ -106,14 +106,14 @@ async def test_refusals_are_counted_for_the_host_that_refused(rig, site):  # noq
     site.routes["/no"] = Reply(403)
     for number in range(5):
         site.routes[f"/hop{number}"] = Reply(
-            302, headers={"Location": site.url("/no", "127.0.0.2")}
+            302, headers={"Location": site.url("/no", "localhost")}
         )
         server.grants.append(grant(site.url(f"/hop{number}"), rate_rules=[]))
         await worker.step()
         if number == 3:
-            assert worker._refusals == {"127.0.0.2": 4}
+            assert worker._refusals == {"localhost": 4}
     assert server.results[-1][1]["signal"] == "blocked"
-    assert "127.0.0.2" not in worker._refusals and "127.0.0.1" not in worker._refusals
+    assert "localhost" not in worker._refusals and "127.0.0.1" not in worker._refusals
 
 
 @pytest.mark.parametrize(
