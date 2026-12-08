@@ -20,14 +20,28 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf input
       - uses: actions/checkout@v4
+        with:
+          path: vahan
+      - uses: actions/checkout@v4
+        with:
+          repository: vahak-tech/vahak-protocol
+          path: vahak-protocol
+          token: ${{ secrets.CI_DEPS_TOKEN || github.token }}
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: uv sync
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run pytest -q
-      - run: uv run python tools/check_wheel.py --python ${{ matrix.python }}
+      - name: Build sibling protocol wheel
+        run: uv build --wheel --out-dir "${{ runner.temp }}/wheels" vahak-protocol
+      - working-directory: vahan
+        run: uv sync --find-links "${{ runner.temp }}/wheels"
+      - working-directory: vahan
+        run: uv run ruff check .
+      - working-directory: vahan
+        run: uv run ruff format --check .
+      - working-directory: vahan
+        run: uv run pytest -q
+      - working-directory: vahan
+        run: uv run python tools/check_wheel.py --python ${{ matrix.python }} --find-links "${{ runner.temp }}/wheels"
 
   # Real Linux cgroupsv2 container tests stay on Ubuntu 24.04; cross-platform
   # Podman CLI, Podman Machine, and Windows lock tests run in the test matrix.
@@ -35,17 +49,29 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: vahan
+      - uses: actions/checkout@v4
+        with:
+          repository: vahak-tech/vahak-protocol
+          path: vahak-protocol
+          token: ${{ secrets.CI_DEPS_TOKEN || github.token }}
+      - run: sudo apt-get update && sudo apt-get install -y podman
+      - run: podman --version && podman info --format '{{.Host.CgroupsVersion}}'
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: sudo apt-get update && sudo apt-get install -y podman
-      - run: podman --version && podman info --format '{{.Host.CgroupsVersion}}'
-      - run: uv sync
+      - name: Build sibling protocol wheel
+        run: uv build --wheel --out-dir "${{ runner.temp }}/wheels" vahak-protocol
+      - working-directory: vahan
+        run: uv sync --find-links "${{ runner.temp }}/wheels"
       - name: Build the runtime image
+        working-directory: vahan
         env:
           VAHAN_HOME: ${{ runner.temp }}/vahan
         run: uv run vahan sandbox install
       - name: Container tests
+        working-directory: vahan
         env:
           VAHAN_TEST_IMAGE: localhost/vahak-runtime:0.1.0
         run: uv run pytest -q tests/test_sandbox.py
@@ -54,9 +80,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: vahan
+      - uses: actions/checkout@v4
+        with:
+          repository: vahak-tech/vahak-protocol
+          path: vahak-protocol
+          token: ${{ secrets.CI_DEPS_TOKEN || github.token }}
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.10"
-      - run: uv sync
-      - run: uv export --no-emit-workspace --no-hashes --no-dev -o requirements.txt
-      - run: uv run pip-audit -r requirements.txt --no-deps --disable-pip
+      - name: Build sibling protocol wheel
+        run: uv build --wheel --out-dir "${{ runner.temp }}/wheels" vahak-protocol
+      - working-directory: vahan
+        run: uv sync --find-links "${{ runner.temp }}/wheels"
+      - working-directory: vahan
+        run: uv export --find-links "${{ runner.temp }}/wheels" --no-emit-workspace --no-hashes --no-dev --no-emit-package vahak-protocol -o requirements.txt
+      - working-directory: vahan
+        run: uv run pip-audit -r requirements.txt --no-deps --disable-pip
