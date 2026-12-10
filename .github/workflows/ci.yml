@@ -7,9 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -26,13 +31,16 @@ jobs:
       - run: uv sync
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run pytest -q
+      - env:
+          PYTHONUNBUFFERED: "1"
+        run: uv run pytest -v --durations=15 -o faulthandler_timeout=45
       - run: uv run python tools/check_wheel.py --python ${{ matrix.python }}
 
   # Real Linux cgroupsv2 container tests stay on Ubuntu 24.04; cross-platform
   # Podman CLI, Podman Machine, and Windows lock tests run in the test matrix.
   sandbox:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -47,11 +55,13 @@ jobs:
         run: uv run vahan sandbox install
       - name: Container tests
         env:
+          PYTHONUNBUFFERED: "1"
           VAHAN_TEST_IMAGE: localhost/vahak-runtime:0.1.0
-        run: uv run pytest -q tests/test_sandbox.py
+        run: uv run pytest -v --durations=10 -o faulthandler_timeout=45 tests/test_sandbox.py
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
