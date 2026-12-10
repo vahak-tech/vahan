@@ -67,6 +67,22 @@ def test_policy_commands(tmp_path, monkeypatch):
     assert CliRunner().invoke(app, ["policy", "set", "--execution", "maybe"]).exit_code == 1
 
 
+def test_policy_tags_normalization_and_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("VAHAN_HOME", str(tmp_path))
+    result = CliRunner().invoke(
+        app, ["policy", "set", "--tag", " US-East ", "--tag", "residential", "--tag", "us-east"]
+    )
+    assert result.exit_code == 0, result.output
+    assert config.load(tmp_path).policy.tags == ("us-east", "residential")
+
+    clear = CliRunner().invoke(app, ["policy", "set", "--clear-tags"])
+    assert clear.exit_code == 0, clear.output
+    assert config.load(tmp_path).policy.tags == ()
+
+    with pytest.raises(config.ConfigError):
+        config.set_policy(tmp_path, tags=["invalid tag!"])
+
+
 @pytest.mark.parametrize(
     "address,public",
     [

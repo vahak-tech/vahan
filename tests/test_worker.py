@@ -699,3 +699,36 @@ async def test_rotate_pilot_key_command_verifies_updates_and_rejects_bad_signatu
     assert updated.pilot_key_fingerprint == new_pilot.fingerprint
     assert worker.manager.status.pinned_key_fingerprint == new_pilot.fingerprint
     assert server.heartbeats[-1]["sandbox"]["pinned_key_fingerprint"] == new_pilot.fingerprint
+
+
+def test_result_for_packs_multi_artifact_zip_and_forwards_logs(rig):
+    import io
+    import zipfile
+
+    worker, _server, home = rig
+    from vahan import pages
+    from vahan.sandbox.manager import RunReport, Stats
+
+    report = RunReport(
+        exit_code=0,
+        outputs={
+            "result.json": b'{"title":"Doc"}',
+            "content.md": b"# Doc\n\nBody",
+        },
+        logs=["parsed 1 doc", "converted to md"],
+        nav={"status": 200, "final_url": "https://example.com/doc"},
+        navigations=1,
+        stats=Stats(bytes_in=100, bytes_out=20),
+    )
+    req = worker.result_for("https://example.com/doc", report, 42)
+    assert req.logs == ["parsed 1 doc", "converted to md"]
+    assert req.page is not None
+    saved = pages.load(home, req.page.uid)
+    assert saved is not None
+    with zipfile.ZipFile(io.BytesIO(saved), "r") as zf:
+        assert zf.namelist() == ["content.md", "result.json"]
+        assert zf.read("content.md") == b"# Doc\n\nBody"
+        assert zf.read("result.json") == b'{"title":"Doc"}'
+    assert (
+        home / "pages" / f"{req.page.uid}.files" / "content.md"
+    ).read_bytes() == b"# Doc\n\nBody"

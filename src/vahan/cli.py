@@ -2,21 +2,28 @@
 
 import asyncio
 import contextlib
+import io
+import json
 import logging
 import sys
+import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import typer
+from pydantic import ValidationError
 
 from vahak_protocol.errors import ErrorCode
 from vahak_protocol.pairing import Owner
-from vahak_protocol.sandbox import SandboxStatus
-from vahan import __version__, config, pairing, sandbox
+from vahak_protocol.sandbox import BundleManifest, SandboxState, SandboxStatus
+from vahan import __version__, config, pairing, policy, sandbox
 from vahan.client import Client, ServerError, Unreachable, check_server_url
+from vahan.gate import Failed as GateFailed
 from vahan.gate import Gate
+from vahan.gate import Refused as GateRefused
 from vahan.grant_loop import Stop, Worker
 from vahan.outbox import Store
-from vahan.sandbox import podman
+from vahan.sandbox import podman, verify
 from vahan.sandbox.manager import SandboxManager
 
 app = typer.Typer(
@@ -351,11 +358,142 @@ def sandbox_status() -> None:
     sandbox_check()
 
 
+def _pack_folder_bundle(folder: Path) -> bytes:
+    skip = {"__pycache__", ".git", ".pytest_cache"}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(folder)
+            if any(part in skip or part.startswith(".DS_Store") for part in rel.parts):
+                continue
+            zf.write(path, rel.as_posix())
+    return buf.getvalue()
+
+
+async def _run_local_bundle(
+    folder: Path,
+    url: str,
+    *,
+    params: dict,
+    settings: config.Settings,
+    home_dir: Path,
+) -> tuple[BundleManifest, object]:
+    manifest_file = folder / "manifest.json"
+    if not manifest_file.is_file():
+        raise ValueError(f"missing manifest.json in {folder}")
+    try:
+        manifest = BundleManifest.model_validate_json(manifest_file.read_text(encoding="utf-8"))
+    except (ValidationError, ValueError) as exc:
+        raise ValueError(f"invalid manifest.json: {exc}") from None
+
+    bundle_bytes = _pack_folder_bundle(folder)
+    verify.check_archive(bundle_bytes, manifest.entrypoint)
+    limits = verify.effective_limits(manifest.limits, settings.policy)
+    if not settings.policy.execution:
+        raise ValueError("local policy has execution=off")
+    if why := policy.refusal(settings.policy, url):
+        raise ValueError(f"blocked by local policy: {why}")
+
+    parsed = urlsplit(url)
+    target_host = (parsed.hostname or "").lower()
+    hosts = {target_host, *(h.lower() for h in manifest.allowed_hosts)}
+    hosts.discard("")
+
+    local_gate = Gate(settings.policy, settings.device_name or "local-test")
+
+    async def hop(hop_url: str) -> str | None:
+        host = (urlsplit(hop_url).hostname or "").lower()
+        if host not in hosts:
+            return "host_not_allowed"
+        try:
+            await local_gate.preflight(settings.policy, hop_url)
+        except GateRefused as refused:
+            return refused.reason
+        except GateFailed as failed:
+            return failed.error
+        return None
+
+    manager = SandboxManager(home_dir, settings)
+    await manager.start()
+    try:
+        await manager.check()
+        if manager.status.status != SandboxState.ok:
+            raise RuntimeError(f"sandbox is {manager.status.status.value}: {manager.reason}")
+        needs_browser = manifest.needs_browser
+        report = await manager.run(
+            bundle=bundle_bytes,
+            entrypoint=manifest.entrypoint,
+            limits=limits,
+            endpoint=url,
+            params=params,
+            hosts=hosts,
+            window_s=float(limits.timeout_s),
+            hop=hop,
+            needs_browser=needs_browser,
+        )
+        return manifest, report
+    finally:
+        await manager.stop()
+
+
+@sandbox_app.command("test")
+def sandbox_test(
+    folder: Path = typer.Argument(
+        ..., help="Bundle directory containing manifest.json and entrypoint script."
+    ),
+    url: str = typer.Argument(..., help="Target endpoint URL to run against."),
+    params: str = typer.Option("{}", "--params", help="JSON object of run parameters."),
+) -> None:
+    """Dry-run a local bundle folder against a URL inside this device's sandbox."""
+    if not folder.is_dir():
+        _fail(f"Not a directory: {folder}")
+    try:
+        parsed_params = json.loads(params)
+    except ValueError as exc:
+        _fail(f"--params must be valid JSON: {exc}")
+    if not isinstance(parsed_params, dict):
+        _fail("--params must be a JSON object")
+    settings = _load()
+    try:
+        _manifest, report = asyncio.run(
+            _run_local_bundle(
+                folder,
+                url,
+                params=parsed_params,
+                settings=settings,
+                home_dir=config.home(),
+            )
+        )
+    except (ValueError, verify.Rejected, RuntimeError) as exc:
+        _fail(str(exc))
+
+    for line in report.logs:
+        typer.echo(f"[log] {line}")
+    typer.echo(
+        f"Navigations: {report.navigations}  "
+        f"In: {report.stats.bytes_in}B  Out: {report.stats.bytes_out}B"
+    )
+    if report.endpoints:
+        typer.echo(f"Extracted endpoints ({len(report.endpoints)}):")
+        for ep in report.endpoints[:10]:
+            typer.echo(f"  {ep}")
+    for name in sorted(report.outputs):
+        data = report.outputs[name]
+        typer.echo(f"Output {name} ({len(data)} bytes):")
+        preview = data.decode("utf-8", errors="replace")[:500]
+        typer.echo(preview)
+    if report.error:
+        _fail(f"Script error ({report.error}): {report.message or ''}".strip())
+
+
 def _show_policy(rules: config.Policy) -> None:
     typer.echo(f"Execution:      {'on' if rules.execution else 'off'}")
     typer.echo("Domains:        " + (", ".join(rules.allowed_domains) or "any public site"))
     typer.echo("Private network: " + ("refused" if rules.refuse_private_network else "ALLOWED"))
     typer.echo(f"Purge mode:     {rules.purge_mode} ({rules.purge_after_hours}h)")
+    typer.echo("Tags:           " + (", ".join(rules.tags) or "none"))
 
 
 @policy_app.command("show")
@@ -379,6 +517,10 @@ def policy_set(
     purge_after_hours: int = typer.Option(
         None, min=1, help="With periodic purge: hours to keep local pages."
     ),
+    tag: list[str] = typer.Option(
+        None, "--tag", help="Node capability/region tag (e.g. us-east). Repeat for more."
+    ),
+    clear_tags: bool = typer.Option(False, "--clear-tags", help="Clear node tags."),
 ) -> None:
     """Change your rules. A running Vahan applies them from its next request."""
     _load()
@@ -408,6 +550,10 @@ def policy_set(
         changes["purge_mode"] = purge_mode
     if purge_after_hours is not None:
         changes["purge_after_hours"] = purge_after_hours
+    if clear_tags:
+        changes["tags"] = []
+    elif tag:
+        changes["tags"] = list(tag)
     try:
         _show_policy(config.set_policy(config.home(), **changes))
     except config.ConfigError as problem:

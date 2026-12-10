@@ -4,9 +4,11 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -31,6 +33,7 @@ from vahak_protocol.jobs import (
     ERROR_BUNDLE_REJECTED,
     ERROR_EXTRA_NAVIGATION,
     ERROR_SANDBOX_UNSAFE,
+    MAX_LOG_LINES,
     AttemptResultRequest,
     Grant,
     NextAttemptRequest,
@@ -81,6 +84,17 @@ def _host(url: str) -> str:
 
 class Stop(Exception):
     """The Vahan cannot carry on. The message is for the owner."""
+
+
+def _pack_outputs_zip(outputs: dict[str, bytes]) -> bytes:
+    """Pack multiple script output files deterministically so hashes match across runs."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(outputs):
+            info = zipfile.ZipInfo(Path(name).name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(info, outputs[name])
+    return buf.getvalue()
 
 
 class Worker:
@@ -605,14 +619,12 @@ class Worker:
                 endpoints.append(absolute)
         final = final_url[:2048] if final_url and final_url != url else None
         page = None
-        content = report.outputs.get("result.json")
         if loaded and error is None and report.outputs:
             uid = uuid7().hex
-            digest_source = (
-                content
-                if content is not None
-                else b"".join(report.outputs[k] for k in sorted(report.outputs))
-            )
+            if len(report.outputs) > 1:
+                digest_source = _pack_outputs_zip(report.outputs)
+            else:
+                digest_source = next(iter(report.outputs.values()))
             total_size = len(digest_source)
             pages.save(self.directory, uid, digest_source)
             others = {k: v for k, v in report.outputs.items() if k != "result.json"}
@@ -644,6 +656,7 @@ class Worker:
             bytes_in=report.stats.bytes_in,
             bytes_out=report.stats.bytes_out,
             extracted_endpoints=endpoints[:5000],
+            logs=list(report.logs[:MAX_LOG_LINES]),
             page=page,
             sandbox=summary,
         )

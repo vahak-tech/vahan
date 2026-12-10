@@ -6,8 +6,10 @@ fetch of the granted URL, with its redirects. A second navigation ends the run.
 
 import base64
 import http.client
+import io
 import json
 import os
+import re
 import ssl
 import time
 import zlib
@@ -75,6 +77,45 @@ def read_body(response: http.client.HTTPResponse, limit: int) -> bytes:
     return bytes(body)
 
 
+DEFAULT_STRIP_TAGS = ("script", "style", "noscript", "svg", "iframe")
+
+
+def _to_markdown(
+    html_text: str,
+    *,
+    selector: str | None = None,
+    strip: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    try:
+        from bs4 import BeautifulSoup
+        from markdownify import markdownify
+    except ImportError as exc:
+        raise Stop("markdown_unavailable", f"markdown dependencies missing: {exc}") from None
+    try:
+        soup = BeautifulSoup(html_text, "lxml")
+    except Exception:
+        soup = BeautifulSoup(html_text, "html.parser")
+    strip_tags = DEFAULT_STRIP_TAGS if strip is None else tuple(strip)
+    if selector:
+        selected = soup.select(selector)
+        if not selected:
+            return ""
+        chunks: list[str] = []
+        for node in selected:
+            for tag_name in strip_tags:
+                for el in node.find_all(tag_name):
+                    el.decompose()
+            chunks.append(markdownify(str(node), heading_style="ATX").strip())
+        raw = "\n\n".join(c for c in chunks if c)
+    else:
+        for tag_name in strip_tags:
+            for el in soup.find_all(tag_name):
+                el.decompose()
+        target = soup.body or soup
+        raw = markdownify(str(target), heading_style="ATX")
+    return re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+
 class Response:
     def __init__(self, url: str, status: int, headers: dict, body: bytes) -> None:
         self.url, self.status, self.headers, self.content = url, status, headers, body
@@ -108,6 +149,14 @@ class Response:
 
     def xpath(self, query: str):
         return self._sel().xpath(query)
+
+    def markdown(
+        self,
+        selector: str | None = None,
+        strip: list[str] | tuple[str, ...] | None = None,
+    ) -> str:
+        """Convert the HTML response body to clean Markdown."""
+        return _to_markdown(self.text, selector=selector, strip=strip)
 
 
 class Endpoint:
@@ -336,15 +385,55 @@ class Context:
 
     # --- output -----------------------------------------------------------------
 
-    def save(self, data, name: str = "result") -> None:
-        if not name.replace("_", "").replace("-", "").isalnum() or len(name) > 60:
-            raise Stop("bad_output_name")
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    def _save_raw(self, raw: bytes, filename: str) -> None:
         if self._saved + len(raw) > self._limit:
             raise Stop("output_too_large")
         self._saved += len(raw)
-        with open(os.path.join(self._out, f"{name}.json"), "wb") as output:
+        with open(os.path.join(self._out, filename), "wb") as output:
             output.write(raw)
+
+    @staticmethod
+    def _check_part(value: str, what: str) -> str:
+        if not value or not value.replace("_", "").replace("-", "").isalnum() or len(value) > 60:
+            raise Stop(what)
+        return value
+
+    def save(self, data, name: str = "result") -> None:
+        self._check_part(name, "bad_output_name")
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._save_raw(raw, f"{name}.json")
+
+    def save_text(self, text: str, name: str = "content", ext: str = "md") -> None:
+        """Save a UTF-8 text artifact (for example ``document.md``)."""
+        self._check_part(name, "bad_output_name")
+        self._check_part(ext, "bad_output_ext")
+        self._save_raw(str(text).encode("utf-8"), f"{name}.{ext}")
+
+    def save_bytes(self, data: bytes, name: str, ext: str = "bin") -> None:
+        """Save a binary artifact inside the output budget."""
+        self._check_part(name, "bad_output_name")
+        self._check_part(ext, "bad_output_ext")
+        self._save_raw(bytes(data), f"{name}.{ext}")
+
+    def markdown(
+        self,
+        source: "Response | str",
+        selector: str | None = None,
+        strip: list[str] | tuple[str, ...] | None = None,
+    ) -> str:
+        """Convert HTML (or a Response) into normalized Markdown."""
+        html_text = source.text if isinstance(source, Response) else str(source)
+        return _to_markdown(html_text, selector=selector, strip=strip)
+
+    def pdf_text(self, source: "Response | bytes") -> str:
+        """Extract text from a PDF Response or raw PDF bytes."""
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
+            raise Stop("pdf_unavailable", f"pypdf missing: {exc}") from None
+        raw = source.content if isinstance(source, Response) else bytes(source)
+        reader = PdfReader(io.BytesIO(raw))
+        return "\n\n".join((page.extract_text() or "").strip() for page in reader.pages).strip()
 
     def endpoints(self, urls) -> None:
         for url in urls:

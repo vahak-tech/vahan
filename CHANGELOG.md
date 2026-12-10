@@ -4,6 +4,15 @@ All notable changes to `vahan` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-10
+
+### Added
+- **Protocol v2.1 runtime support (`vahan.grant_loop`, `vahan.heartbeat`):** Upgraded `vahak-protocol` dependency to `>=0.2,<0.3`, forwarded sandbox script `logs` on attempt results, and emitted operator-configured `Policy.tags` in `HeartbeatRequest.tags`.
+- **Node capability & region tags (`vahan.config`, `vahan.cli`):** Added validated `Policy.tags` configuration and `vahan policy set --tag <t>` / `--clear-tags` CLI flags.
+- **Container HTML/Markdown/PDF utilities (`vahan.sandbox.Containerfile`, `harness.ctx`):** Added `beautifulsoup4`, `markdownify`, and `pypdf` to the container runtime image along with `ctx.markdown()` / `Response.markdown()`, `ctx.pdf_text()`, `ctx.save_text()`, and `ctx.save_bytes()`.
+- **Multi-artifact deterministic ZIP packing (`vahan.grant_loop`):** When scripts produce multiple output files, packs them into a deterministic ZIP archive for canonical `content_hash` and relay/offload transport while keeping single-file raw bytes intact.
+- **Local dry-run CLI (`vahan sandbox test <folder> <url>`):** Packs and executes a local bundle directory against a URL under owner policy & sandbox constraints without needing a server connection.
+
 ## [0.1.0] - 2026-12-10
 
 Initial public release of the open-source (Apache-2.0) Vahan worker node targeting `vahak-protocol` `2.0`.

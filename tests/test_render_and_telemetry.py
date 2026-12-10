@@ -385,3 +385,137 @@ async def test_sandbox_pump_records_script_log_messages(caplog):
         )
     assert report.logs == ["parsed 4 items"]
     assert "script: parsed 4 items" in caplog.text
+
+
+def test_heartbeat_includes_policy_tags_when_configured(tmp_path: Path) -> None:
+    assert heartbeat.build(config.Settings(), tmp_path).tags is None
+    settings = config.Settings(policy=config.Policy(tags=("us-east", "browser")))
+    assert heartbeat.build(settings, tmp_path).tags == ["us-east", "browser"]
+
+
+def test_ctx_markdown_save_text_and_pdf_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setitem(sys.modules, "bs4", None)
+    monkeypatch.setitem(sys.modules, "markdownify", None)
+    c = harness_ctx.Context(
+        "http://vahan:pw@127.0.0.1:8080", "https://example.com/p", {}, str(tmp_path), 10_000
+    )
+    resp = harness_ctx.Response(
+        "https://example.com/p",
+        200,
+        {"content-type": "text/html"},
+        b"<html><body><main><h1>Title</h1><script>alert(1)</script></main></body></html>",
+    )
+    with pytest.raises(harness_ctx.Stop) as exc:
+        resp.markdown()
+    assert exc.value.kind == "markdown_unavailable"
+
+    class FakeNode:
+        def __init__(self, html_str: str) -> None:
+            self.html = html_str
+
+        def find_all(self, name: str):
+            return []
+
+        def __str__(self) -> str:
+            return self.html
+
+    class FakeSoup:
+        def __init__(self, html_str: str, _parser: str) -> None:
+            self._html = html_str
+            self.body = FakeNode(html_str)
+
+        def select(self, selector: str):
+            return [FakeNode("<main><h1>Title</h1></main>")] if selector == "main" else []
+
+        def find_all(self, name: str):
+            return []
+
+    fake_bs4 = SimpleNamespace(BeautifulSoup=FakeSoup)
+    fake_md = SimpleNamespace(markdownify=lambda html_str, **_kw: "# Title\n\nBody")
+    monkeypatch.setitem(sys.modules, "bs4", fake_bs4)
+    monkeypatch.setitem(sys.modules, "markdownify", fake_md)
+    assert c.markdown(resp, selector="main") == "# Title\n\nBody"
+    assert resp.markdown(selector=".missing") == ""
+
+    c.save_text("# Title\n", name="article", ext="md")
+    assert (tmp_path / "article.md").read_text(encoding="utf-8") == "# Title\n"
+    c.save_bytes(b"\x01\x02", name="raw", ext="bin")
+    assert (tmp_path / "raw.bin").read_bytes() == b"\x01\x02"
+
+    fake_pypdf = SimpleNamespace(
+        PdfReader=lambda _bio: SimpleNamespace(
+            pages=[SimpleNamespace(extract_text=lambda: "Page 1")]
+        )
+    )
+    monkeypatch.setitem(sys.modules, "pypdf", fake_pypdf)
+    assert c.pdf_text(b"%PDF-1.4") == "Page 1"
+
+
+def test_sandbox_test_cli_dry_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from vahan.sandbox.manager import RunReport, Stats
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "script.py").write_text(
+        "def handle(ctx, ep):\n    ctx.save({'ok': True})\n", encoding="utf-8"
+    )
+    (bundle_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "entrypoint": "script.py",
+                "python_version": "3.12",
+                "needs_browser": False,
+                "limits": {
+                    "memory_mb": 128,
+                    "cpus": 0.5,
+                    "pids": 32,
+                    "timeout_s": 10,
+                    "output_bytes": 100000,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen: dict = {}
+
+    class FakeManager:
+        def __init__(self, _home: Path, _settings) -> None:
+            self.status = SimpleNamespace(status=SandboxState.ok)
+            self.reason = "ok"
+
+        async def start(self) -> None:
+            pass
+
+        async def check(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def run(self, **kwargs):
+            seen.update(kwargs)
+            return RunReport(
+                outputs={"result.json": b'{"ok": true}'},
+                logs=["fetched 1 page"],
+                endpoints=["https://example.com/item/1"],
+                navigations=1,
+                stats=Stats(bytes_in=512, bytes_out=64),
+            )
+
+    monkeypatch.setenv("VAHAN_HOME", str(home_dir))
+    monkeypatch.setattr(cli, "SandboxManager", FakeManager)
+
+    res = CliRunner().invoke(
+        cli.app,
+        ["sandbox", "test", str(bundle_dir), "https://example.com/start", "--params", '{"q":"a"}'],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen["params"] == {"q": "a"}
+    assert seen["endpoint"] == "https://example.com/start"
+    assert "[log] fetched 1 page" in res.output
+    assert "Output result.json" in res.output

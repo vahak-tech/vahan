@@ -6,10 +6,13 @@ The server never writes to the policy in it.
 
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
+
+_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 
 
 class ConfigError(RuntimeError):
@@ -32,6 +35,8 @@ class Policy:
     max_output_bytes: int = 50_000_000
     purge_mode: str = "off"
     purge_after_hours: int = 24
+    # Operator-declared node tags reported on heartbeats (e.g. ("us-east", "residential")).
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,21 @@ def _check_policy(data: object) -> Policy:
         raise ConfigError("policy.purge_mode must be off, reactive, or periodic")
     if "purge_after_hours" in values:
         values["purge_after_hours"] = int(values["purge_after_hours"])
+    raw_tags = values.get("tags", [])
+    if not isinstance(raw_tags, list | tuple) or not all(isinstance(t, str) for t in raw_tags):
+        raise ConfigError("policy.tags must be a list of tag names")
+    normalized_tags: list[str] = []
+    seen_tags: set[str] = set()
+    for raw in raw_tags:
+        tag = raw.strip().lower()
+        if not tag or not _TAG_RE.match(tag):
+            raise ConfigError(f"policy.tags invalid tag name: {raw!r}")
+        if tag not in seen_tags:
+            seen_tags.add(tag)
+            normalized_tags.append(tag)
+    if len(normalized_tags) > 20:
+        raise ConfigError("policy.tags supports at most 20 tags")
+    values["tags"] = tuple(normalized_tags)
     return Policy(**values)
 
 

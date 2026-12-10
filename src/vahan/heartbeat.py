@@ -30,6 +30,7 @@ def build(
         disk_free_bytes=shutil.disk_usage(directory).free,
         network=pairing.local_network(),
         purge_mode=PurgeMode(settings.policy.purge_mode),
+        tags=list(settings.policy.tags) if settings.policy.tags else None,
         sandbox=sandbox
         or SandboxStatus(
             status=SandboxState.unavailable, pinned_key_fingerprint=settings.pilot_key_fingerprint
