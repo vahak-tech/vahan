@@ -37,6 +37,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://vahak.tech"
 Repository = "https://github.com/vahak-tech/vahan"
+Changelog = "https://github.com/vahak-tech/vahan/blob/main/CHANGELOG.md"
 Issues = "https://github.com/vahak-tech/vahan/issues"
 
 [dependency-groups]
