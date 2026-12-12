@@ -519,3 +519,28 @@ def test_sandbox_test_cli_dry_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert seen["endpoint"] == "https://example.com/start"
     assert "[log] fetched 1 page" in res.output
     assert "Output result.json" in res.output
+
+
+@pytest.mark.asyncio
+async def test_proxy_407_emits_proxy_authenticate_and_ctx_same_normalizes_root_slash() -> None:
+    import asyncio
+
+    from vahan.sandbox.proxy import EgressProxy
+
+    assert harness_ctx._same("https://example.com", "https://example.com/")
+    assert harness_ctx._same("https://example.com#sec", "https://example.com/")
+    assert not harness_ctx._same("https://example.com/a", "https://example.com/b")
+
+    proxy = EgressProxy(Gate(), config.Policy)
+    port = await proxy.start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(4096), timeout=5)
+        writer.close()
+        text = raw.decode("latin-1")
+        assert "407 Proxy Authentication Required" in text
+        assert 'Proxy-Authenticate: Basic realm="vahan"' in text
+    finally:
+        await proxy.stop()

@@ -125,10 +125,9 @@ class EgressProxy:
                 writer.close()
 
     @staticmethod
-    async def _answer(writer: asyncio.StreamWriter, status: str) -> None:
-        writer.write(
-            f"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".encode()
-        )
+    async def _answer(writer: asyncio.StreamWriter, status: str, extra_headers: str = "") -> None:
+        raw = f"HTTP/1.1 {status}\r\n{extra_headers}Connection: close\r\nContent-Length: 0\r\n\r\n"
+        writer.write(raw.encode())
         with contextlib.suppress(ConnectionError):
             await writer.drain()
 
@@ -152,7 +151,11 @@ class EgressProxy:
                 headers[name.strip().lower()] = value.strip()
         expected = "Basic " + base64.b64encode(f"{USER}:{self.password}".encode()).decode()
         if not hmac.compare_digest(headers.get("proxy-authorization", ""), expected):
-            await self._answer(writer, "407 Proxy Authentication Required")
+            await self._answer(
+                writer,
+                "407 Proxy Authentication Required",
+                'Proxy-Authenticate: Basic realm="vahan"\r\n',
+            )
             return
 
         try:

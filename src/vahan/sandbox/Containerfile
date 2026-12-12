@@ -10,13 +10,14 @@ RUN apt-get update \
       beautifulsoup4 markdownify pypdf \
  && rm -rf /var/lib/apt/lists/*
 ARG WITH_BROWSER=0
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/vahak/browsers
 RUN if [ "$WITH_BROWSER" = "1" ]; then \
       apt-get update \
       && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-           fonts-liberation \
+           fonts-liberation libatomic1 \
       && python3 -m pip install --no-cache-dir --break-system-packages playwright \
-      && playwright install chromium \
-      && playwright install-deps chromium \
+      && python3 -m playwright install chromium \
+      && python3 -m playwright install-deps chromium \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 COPY harness /opt/vahak/harness

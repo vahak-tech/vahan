@@ -32,7 +32,8 @@ app = typer.Typer(
     help="Vahan: lend this machine to a Vahak server you trust.",
 )
 policy_app = typer.Typer(
-    no_args_is_help=True, help="Your rules for this machine. The server cannot change them."
+    no_args_is_help=True,
+    help="Your rules for this machine. The server cannot change them.",
 )
 app.add_typer(policy_app, name="policy")
 
@@ -125,7 +126,9 @@ def pair(
         raise typer.Exit(1)
     if not request and code is None:
         entered = typer.prompt(
-            "Pairing code (leave empty to ask the admin for one)", default="", show_default=False
+            "Pairing code (leave empty to ask the admin for one)",
+            default="",
+            show_default=False,
         ).strip()
         code = entered or None
     if request:
@@ -285,7 +288,10 @@ def sandbox_install(
         if probe.info is None:
             if probe.uses_machine:
                 ok, detail = await podman.ensure_machine(
-                    probe.path, init_if_missing=True, start_stopped=True, notify=typer.echo
+                    probe.path,
+                    init_if_missing=True,
+                    start_stopped=True,
+                    notify=typer.echo,
                 )
                 if not ok:
                     raise RuntimeError(detail)
@@ -293,7 +299,9 @@ def sandbox_install(
             if probe.info is None:
                 raise RuntimeError(probe.status_summary())
         runtime_id = await build_image(
-            probe.info.path, f"localhost/vahak-runtime:{__version__}", with_browser=False
+            probe.info.path,
+            f"localhost/vahak-runtime:{__version__}",
+            with_browser=False,
         )
         browser_id = (
             await build_image(
@@ -401,7 +409,7 @@ async def _run_local_bundle(
     hosts = {target_host, *(h.lower() for h in manifest.allowed_hosts)}
     hosts.discard("")
 
-    local_gate = Gate(settings.policy, settings.device_name or "local-test")
+    local_gate = Gate()
 
     async def hop(hop_url: str) -> str | None:
         host = (urlsplit(hop_url).hostname or "").lower()
@@ -415,7 +423,7 @@ async def _run_local_bundle(
             return failed.error
         return None
 
-    manager = SandboxManager(home_dir, settings)
+    manager = SandboxManager(local_gate, lambda: settings)
     await manager.start()
     try:
         await manager.check()
@@ -509,16 +517,20 @@ def policy_set(
     ),
     any_domain: bool = typer.Option(False, "--any-domain", help="Clear the domain list."),
     private_network: str = typer.Option(
-        None, help="refuse (the default) or allow requests to private and local addresses"
+        None,
+        help="refuse (the default) or allow requests to private and local addresses",
     ),
     purge_mode: str = typer.Option(
-        None, help="off, reactive (delete after offload), or periodic (delete after hours)"
+        None,
+        help="off, reactive (delete after offload), or periodic (delete after hours)",
     ),
     purge_after_hours: int = typer.Option(
         None, min=1, help="With periodic purge: hours to keep local pages."
     ),
     tag: list[str] = typer.Option(
-        None, "--tag", help="Node capability/region tag (e.g. us-east). Repeat for more."
+        None,
+        "--tag",
+        help="Node capability/region tag (e.g. us-east). Repeat for more.",
     ),
     clear_tags: bool = typer.Option(False, "--clear-tags", help="Clear node tags."),
 ) -> None:

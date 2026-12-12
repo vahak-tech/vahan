@@ -164,8 +164,13 @@ class Endpoint:
         self.url = url
 
 
+def _norm(url: str):
+    parts = urlsplit(url)
+    return parts._replace(path=parts.path or "/", fragment="")
+
+
 def _same(a: str, b: str) -> bool:
-    return urlsplit(a)._replace(fragment="") == urlsplit(b)._replace(fragment="")
+    return _norm(a) == _norm(b)
 
 
 class Context:
