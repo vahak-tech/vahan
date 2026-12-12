@@ -30,9 +30,12 @@ from vahak_protocol.events import (
     SourceState,
 )
 from vahak_protocol.jobs import (
+    ERROR_BLOCKED_BY_ROBOTS,
     ERROR_BUNDLE_REJECTED,
     ERROR_EXTRA_NAVIGATION,
+    ERROR_ROBOTS_UNAVAILABLE,
     ERROR_SANDBOX_UNSAFE,
+    MAX_LOG_LINE_CHARS,
     MAX_LOG_LINES,
     AttemptResultRequest,
     Grant,
@@ -80,6 +83,24 @@ def _host(url: str) -> str:
         return urlsplit(url).hostname or ""
     except ValueError:
         return ""
+
+
+def _diag_line(prefix: str, message: str) -> str:
+    """Format a single bounded diagnostic log line for an attempt."""
+    text = f"[{prefix}] {message}".replace("\r", " ").replace("\n", " ").strip()
+    return text[:MAX_LOG_LINE_CHARS]
+
+
+def _refusal_log(refusal: Refused, target: str) -> str:
+    prefix = (
+        "robots"
+        if refusal.reason in (ERROR_BLOCKED_BY_ROBOTS, ERROR_ROBOTS_UNAVAILABLE)
+        else "preflight"
+    )
+    detail = refusal.detail
+    if detail and detail != refusal.why:
+        return _diag_line(prefix, f"{refusal.reason} for {target}: {refusal.why} ({detail})")
+    return _diag_line(prefix, f"{refusal.reason} for {target}: {refusal.why}")
 
 
 class Stop(Exception):
@@ -395,7 +416,14 @@ class Worker:
             return
         if grant.instruction is None:
             self._keep(
-                attempt_id, AttemptResultRequest(status=ResultStatus.failed, error="no_script")
+                attempt_id,
+                AttemptResultRequest(
+                    status=ResultStatus.failed,
+                    error="no_script",
+                    logs=[
+                        _diag_line("attempt", f"No script instruction granted for {grant.endpoint}")
+                    ],
+                ),
             )
             return
         try:
@@ -404,7 +432,15 @@ class Worker:
             log.warning("bundle refused: %s", problem)
             self._keep(
                 attempt_id,
-                AttemptResultRequest(status=ResultStatus.failed, error=ERROR_BUNDLE_REJECTED),
+                AttemptResultRequest(
+                    status=ResultStatus.failed,
+                    error=ERROR_BUNDLE_REJECTED,
+                    logs=[
+                        _diag_line(
+                            "bundle", f"Bundle rejected ({ERROR_BUNDLE_REJECTED}): {problem}"
+                        )
+                    ],
+                ),
             )
             return
         except (Unreachable, ServerError) as problem:
@@ -423,9 +459,19 @@ class Worker:
         rules = config.load(self.directory).policy  # read now, so an edit applies at once
         if self.manager.status.status != SandboxState.ok:
             # Nothing ran; the endpoint stays pending for a device whose sandbox works.
+            reason = self.manager.reason or "sandbox check has not passed"
             self._keep(
                 attempt_id,
-                AttemptResultRequest(status=ResultStatus.blocked, error=ERROR_SANDBOX_UNSAFE),
+                AttemptResultRequest(
+                    status=ResultStatus.blocked,
+                    error=ERROR_SANDBOX_UNSAFE,
+                    logs=[
+                        _diag_line(
+                            "sandbox",
+                            f"Sandbox state is {self.manager.status.status.value}: {reason}",
+                        )
+                    ],
+                ),
             )
             return
         try:
@@ -437,13 +483,24 @@ class Worker:
                     status=ResultStatus.blocked,
                     error=refusal.reason,
                     retry_after_s=refusal.retry_after_s,
+                    logs=[_refusal_log(refusal, grant.endpoint)],
                 ),
             )
             self.store.log_request(attempt_id, grant.endpoint, refusal.reason, None, 0)
             return
         except Failed as failure:
             self._keep(
-                attempt_id, AttemptResultRequest(status=ResultStatus.failed, error=failure.error)
+                attempt_id,
+                AttemptResultRequest(
+                    status=ResultStatus.failed,
+                    error=failure.error,
+                    logs=[
+                        _diag_line(
+                            "preflight",
+                            f"{failure.error} for {grant.endpoint}: {failure.detail}",
+                        )
+                    ],
+                ),
             )
             self.store.log_request(attempt_id, grant.endpoint, failure.error, None, 0)
             return
@@ -458,16 +515,24 @@ class Worker:
 
         hosts = {_host(grant.endpoint), *(h.lower() for h in verified.manifest.allowed_hosts)}
         hosts.discard("")
+        hop_logs: list[str] = []
 
         async def hop(url: str) -> str | None:
             host = _host(url)
             if host not in hosts:
+                hop_logs.append(
+                    _diag_line(
+                        "hop", f"host_not_allowed for {url} (allowed: {', '.join(sorted(hosts))})"
+                    )
+                )
                 return "host_not_allowed"  # decided before any request, even for robots.txt
             try:
                 delay = await self.gate.preflight(rules, url)
             except Refused as refusal:
+                hop_logs.append(_refusal_log(refusal, url))
                 return refusal.reason
             except Failed as failure:
+                hop_logs.append(_diag_line("hop", f"{failure.error} for {url}: {failure.detail}"))
                 return failure.error
             if host != _host(grant.endpoint):
                 await self.pacer.wait(host, grant.rate_rules, delay)
@@ -503,15 +568,27 @@ class Worker:
             return
         try:
             report = run.result()
-        except Exception:  # whatever went wrong, this endpoint fails and the Vahan carries on
+        except (
+            Exception
+        ) as error:  # whatever went wrong, this endpoint fails and the Vahan carries on
             log.exception("the sandbox failed on %s", grant.endpoint)
             self._keep(
-                attempt_id, AttemptResultRequest(status=ResultStatus.failed, error="sandbox_error")
+                attempt_id,
+                AttemptResultRequest(
+                    status=ResultStatus.failed,
+                    error="sandbox_error",
+                    logs=[
+                        _diag_line(
+                            "sandbox",
+                            f"Sandbox failed on {grant.endpoint} ({type(error).__name__}): {error}",
+                        )
+                    ],
+                ),
             )
             self.store.log_request(attempt_id, grant.endpoint, "sandbox_error", None, 0)
             return
         duration = int((time.monotonic() - started) * 1000)
-        result = self.result_for(grant.endpoint, report, duration)
+        result = self.result_for(grant.endpoint, report, duration, extra_logs=hop_logs)
         crawl = self._crawl_delay
         self._crawl_delay = min(crawl, 3600) if crawl else None
         if report.unsafe:
@@ -580,9 +657,20 @@ class Worker:
             self._refusals.pop(host, None)
         return None
 
-    def result_for(self, url: str, report: RunReport, duration_ms: int) -> AttemptResultRequest:
+    def result_for(
+        self,
+        url: str,
+        report: RunReport,
+        duration_ms: int,
+        *,
+        extra_logs: list[str] | None = None,
+    ) -> AttemptResultRequest:
         if report.unsafe:
-            return AttemptResultRequest(status=ResultStatus.blocked, error=ERROR_SANDBOX_UNSAFE)
+            return AttemptResultRequest(
+                status=ResultStatus.blocked,
+                error=ERROR_SANDBOX_UNSAFE,
+                logs=[_diag_line("sandbox", f"{ERROR_SANDBOX_UNSAFE}: {report.unsafe}")],
+            )
         summary = SandboxSummary(
             exit_code=report.exit_code,
             killed_by_limit=report.killed_by_limit,
@@ -643,6 +731,9 @@ class Worker:
                 content_hash="sha256:" + hashlib.sha256(digest_source).hexdigest(),
                 size_bytes=total_size,
             )
+        logs = [*(extra_logs or []), *report.logs]
+        if status != ResultStatus.succeeded and not logs and error:
+            logs.append(_diag_line("sandbox", f"{error} for {url}"))
         return AttemptResultRequest(
             status=status,
             http_status=status_code,
@@ -656,7 +747,7 @@ class Worker:
             bytes_in=report.stats.bytes_in,
             bytes_out=report.stats.bytes_out,
             extracted_endpoints=endpoints[:5000],
-            logs=list(report.logs[:MAX_LOG_LINES]),
+            logs=logs[:MAX_LOG_LINES],
             page=page,
             sandbox=summary,
         )

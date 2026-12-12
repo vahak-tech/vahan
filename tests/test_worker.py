@@ -732,3 +732,42 @@ def test_result_for_packs_multi_artifact_zip_and_forwards_logs(rig):
     assert (
         home / "pages" / f"{req.page.uid}.files" / "content.md"
     ).read_bytes() == b"# Doc\n\nBody"
+
+
+async def test_preflight_failures_attach_diagnostic_logs(rig, site):
+    worker, server, home = rig
+
+    async def nowhere(host, port):
+        raise OSError("temporary failure in name resolution")
+
+    worker.gate._resolve = nowhere
+    server.grants.append(grant("https://missing.example.test/docs"))
+    await worker.step()
+    dns_result = server.results[-1][1]
+    assert dns_result["status"] == "failed"
+    assert dns_result["error"] == "dns_error"
+    assert dns_result["logs"]
+    assert any(
+        "[preflight]" in line and "missing.example.test" in line for line in dns_result["logs"]
+    )
+
+    # robots_unavailable includes HTTP/connection diagnostic detail
+    worker.gate = type(worker.gate)()
+    site.routes["/robots.txt"] = Reply(503)
+    server.grants.append(grant(site.url("/page")))
+    await worker.step()
+    robots_result = server.results[-1][1]
+    assert robots_result["status"] == "blocked"
+    assert robots_result["error"] == "robots_unavailable"
+    assert any("[robots]" in line and "HTTP 503" in line for line in robots_result["logs"])
+
+    # owner block attaches [preflight] log
+    config.set_policy(home, refuse_private_network=True)
+    server.grants.append(grant(site.url("/private")))
+    await worker.step()
+    owner_result = server.results[-1][1]
+    assert owner_result["status"] == "blocked"
+    assert owner_result["error"] == "blocked_by_owner"
+    assert any(
+        "[preflight]" in line and "blocked_by_owner" in line for line in owner_result["logs"]
+    )

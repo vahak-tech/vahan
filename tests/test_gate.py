@@ -129,6 +129,25 @@ async def test_network_failures_are_named(site):
     with pytest.raises(Failed) as caught:
         await Gate(resolver=nowhere).preflight(OPEN, "http://nowhere.test/")
     assert caught.value.error == "dns_error"
+    assert "nowhere.test" in caught.value.detail
+    assert "no such name" in caught.value.detail
+
+    # connect_error keeps canonical error and includes connection detail
+    async def unreachable(host, port):
+        return ["127.0.0.1"]
+
+    with pytest.raises(Failed) as conn_caught:
+        await Gate(resolver=unreachable, deadline_s=0.5)._send(
+            "http://unreachable.test:1/", "unreachable.test", 1, ["127.0.0.1"], 1024
+        )
+    assert conn_caught.value.error == "connect_error"
+    assert "unreachable.test:1" in conn_caught.value.detail
+
+    # robots_unavailable preserves underlying cause in Refused.detail
+    site.routes["/robots.txt"] = Reply(503)
+    refused = await refusal(Gate(), OPEN, site.url("/a"))
+    assert refused.reason == "robots_unavailable"
+    assert "HTTP 503" in refused.detail
 
 
 def test_retry_after_in_both_forms():
